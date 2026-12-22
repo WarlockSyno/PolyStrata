@@ -56,7 +56,8 @@ bool attn_v_ahead_host() {
     if (g_vahead_force >= 0) return g_vahead_force == 1;
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SYCL_Q4_ATTN_VAHEAD");
-        return !(v && v[0] == '0');
+        if (v && *v) return v[0] != '0';
+        return strata::poly::xe::has_2d_block_io(strata::gpu::sycl_queue(nullptr).get_device());
     }();
     return on;
 }
