@@ -650,15 +650,18 @@ namespace {
 // STRATA_SYCL_Q4_GDN_COLS=0 keeps state_reg() (also 2 or 8 columns, for the tests); q4_gdn_cols_force() (the tests)
 // wins over the environment.
 int g_gdn_cols_force = -1;
-int q4_gdn_cols() {
+int q4_gdn_cols(const sycl::device& dev) {
     if (g_gdn_cols_force >= 0) return g_gdn_cols_force;
-    static const int n = [] {
+    static const int env_c = [] {
         const char* v = std::getenv("STRATA_SYCL_Q4_GDN_COLS");
-        if (!v || !*v) return 4;
+        if (!v || !*v) return -1;
         const int c = std::atoi(v);
         return c == 2 || c == 4 || c == 8 ? c : 0;
     }();
-    return n;
+    if (env_c >= 0) return env_c;
+    // state_reg_cols<4, 4> was tuned on Xe2 (Arc B390); on DG2 (Arc A750) it is 42-71% slower than state_reg (cols=0),
+    // which is bit-for-bit identical (poly_tests/gdn_sig_test.cpp).
+    return strata::poly::xe::has_2d_block_io(dev) ? 4 : 0;
 }
 
 // The four-column update sums its columns with warp_sums<4>() (dev.hpp: each column's warp_sum() bits, 6 exchanges
@@ -707,7 +710,7 @@ void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, co
     const float* qc = qkv;
     if (dim == 128 && !snap && rows >= 64 && q4_gdn_chunk_on()) {
         gdn_chunked_scan(qc, decay, share, s, out, n_head, k_heads, rows, stream);
-    } else if (const int cols = q4_gdn_cols(); cols > 0 && !snap && dim == 128 && rows > 1) {
+    } else if (const int cols = q4_gdn_cols(q(stream).q.get_device()); cols > 0 && !snap && dim == 128 && rows > 1) {
         constexpr int kSgs = 4;   // sub-groups a work-group
         const int wgs = n_head * (dim / (cols * kSgs));
         auto go = [&](auto cols_c, auto rs_c) {
