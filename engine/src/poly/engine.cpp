@@ -27925,12 +27925,19 @@ void Engine::build_mirror() {
     // On Windows WDDM, vram_ahead()'s per-layer cross-stream H2D + event syncs and loss of fuse_sh_gate()
     // measured ~15-20% slower on AR decode and ~6% slower on DFlash2 than keeping the pinned mirror for
     // prompt staging + cache swaps alone; require explicit STRATA_POLY_AHEAD=1 when PREFILL_FAST or WIN_DIRECT enables the mirror.
-    const bool win_skip_ahead = (prefill_fast_enabled() || win_direct_mirror_) && !(ahead && ahead[0] == '1');
+    const bool skip_ahead = (prefill_fast_enabled() || win_direct_mirror_) && !(ahead && ahead[0] == '1');
+#elif defined(STRATA_GPU_SYCL)
+    // On discrete Arc A750 (PCIe 3.0 x16 + dual-channel DDR4-2133), vram_ahead()'s speculative per-layer H2D uploads
+    // contend with CPU expert reads: STRATA_POLY_AHEAD=0 cut warmup 13.7 s -> 1.9 s and 200-token decode wall time
+    // 13.7 s -> 8.7 s. Keep it opt-in via STRATA_POLY_AHEAD=1 on discrete SYCL GPUs; leave UMA (e.g. B390) unchanged.
+    int is_uma = 0;
+    (void) cudaDeviceGetAttribute(&is_uma, cudaDevAttrIntegrated, device_);
+    const bool skip_ahead = !is_uma && !(ahead && ahead[0] == '1');
 #else
-    const bool win_skip_ahead = false;
+    const bool skip_ahead = false;
 #endif
     ahead_slots_ = std::min<int>(Ahead::kSlots, (int) (stage_narrow_ / ahead_stride_ / (kAheadGroups + 1)));
-    if ((ahead && ahead[0] == '0') || win_skip_ahead || opt_.batch > 0 || opt_.expert_swaps <= 0 || card_far_ ||
+    if ((ahead && ahead[0] == '0') || skip_ahead || opt_.batch > 0 || opt_.expert_swaps <= 0 || card_far_ ||
         !up_ || !ahead_dev_ || ahead_slots_ < 4) {
         ahead_slots_ = 0;
         return;
