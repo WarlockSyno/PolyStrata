@@ -845,9 +845,14 @@ template <class F> void pattn_sg8_launch(sycl::handler& h, size_t groups, F body
     h.parallel_for(sycl::nd_range<1>(groups * 64, 64), PattnSg8Kernel<F>{body});
 }
 
+inline uint16_t kv_q8_finite_hbits(uint16_t h) {
+    return (h & 0x7c00u) == 0x7c00u ? 0u : h;
+}
+
+template <bool IS_Q8>
 void attend_prompt_tile_sg8(void* stream, const float* qp, const uint16_t* keys, const uint16_t* vals,
-                            const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, float* out, int n_head,
-                            int n_kv, int rows, float scale) {
+                            Kvq8 kq8, Kvq8 vq8, const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                            float* out, int n_head, int n_kv, int rows, float scale) {
     namespace mx = sycl::ext::oneapi::experimental::matrix;
     constexpr int D = 256, G = 8, R = 4, NC = R * G, SS = 64, HC = SS / 2, WC = 2048, WW = WC / 32;
     using TA = mx::joint_matrix<sycl::sub_group, sycl::half, mx::use::a, 8, 16, mx::layout::row_major>;
@@ -902,6 +907,10 @@ void attend_prompt_tile_sg8(void* stream, const float* qp, const uint16_t* keys,
             }
             top = sycl::reduce_over_group(wg, top, sycl::maximum<int>());
             const size_t kv_row = (size_t) n_kv * D;
+            const size_t k_cs = IS_Q8 ? (kq8.rs ? kq8.rs : kv_row) : kv_row;
+            const size_t k_ss = k_cs >> 5;
+            const size_t v_cs = IS_Q8 ? (vq8.rs ? vq8.rs : kv_row) : kv_row;
+            const size_t v_ss = v_cs >> 5;
             const int col = tid >> 1, hf = tid & 1;
             float m_c = -kFltMax, l_c = 0.0f;
             bool first_step = true;
@@ -939,44 +948,111 @@ void attend_prompt_tile_sg8(void* stream, const float* qp, const uint16_t* keys,
                     {   // Q.K: sub-group s handles 8 cells (j = u0 + s * 8 + lane)
                         const int j = u0 + s * 8 + lane;
                         const int o = j < n_u ? int(ls[j]) : -1;
-                        const uint16_t* kp = keys + (size_t) (w0 + (o < 0 ? 0 : o)) * kv_row + (size_t) kvh * D;
-                        TC acc[R];
-#pragma unroll
-                        for (int r = 0; r < R; ++r) mx::joint_matrix_fill(sg, acc[r], 0.0f);
+                        const size_t k_row = (size_t) (w0 + (o < 0 ? 0 : o));
                         sycl::half* my_bk = bk + s * 128;
+                        float* my_t = tmp + s * 64;
+                        if constexpr (IS_Q8) {
+                            const int8_t* kcp = kq8.codes + k_row * k_cs + (size_t) kvh * D;
+                            const uint16_t* ksp = kq8.scales + k_row * k_ss + (size_t) kvh * (D >> 5);
+                            float qscore[R][G];
+#pragma unroll
+                            for (int r = 0; r < R; ++r)
+#pragma unroll
+                                for (int hd = 0; hd < G; ++hd) qscore[r][hd] = 0.0f;
 #pragma unroll 1
-                        for (int k = 0; k < D / 16; ++k) {
-                            const sycl::vec<uint16_t, 8> v0 = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(kp + k * 16);
-                            const sycl::vec<uint16_t, 8> v1 = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(kp + k * 16 + 8);
-                            *reinterpret_cast<sycl::vec<uint16_t, 8>*>(reinterpret_cast<uint16_t*>(my_bk + lane * 16)) = v0;
-                            *reinterpret_cast<sycl::vec<uint16_t, 8>*>(reinterpret_cast<uint16_t*>(my_bk + lane * 16 + 8)) = v1;
-                            sycl::group_barrier(sg);
-                            TB mb;
-                            mx::joint_matrix_load(sg, mb, lp_h(my_bk), 16);
+                            for (int b = 0; b < D / 32; ++b) {
+                                // Factor sc_k out per 32-dim Q8_0 block: int8 codes [-127, 127] are exact in FP16.
+                                const float sc_k = half_to_float(kv_q8_finite_hbits(ksp[b]));
+                                TC bacc[R];
 #pragma unroll
-                            for (int r = 0; r < R; ++r) {
-                                const int qr = sycl::min(qi0 + r, rows - 1);
+                                for (int r = 0; r < R; ++r) mx::joint_matrix_fill(sg, bacc[r], 0.0f);
 #pragma unroll
-                                for (int lv = 0; lv < 2; ++lv) {
-                                    const sycl::half* base =
-                                        reinterpret_cast<const sycl::half*>(q16 + (((size_t) qr * n_kv + kvh) * 2 + lv) * (G * D));
-                                    TA ma;
-                                    mx::joint_matrix_load(sg, ma, gp_h(base + k * 16), D);
-                                    mx::joint_matrix_mad(sg, acc[r], ma, mb, acc[r]);
+                                for (int sub = 0; sub < 2; ++sub) {
+                                    const int k = b * 2 + sub;
+                                    const sycl::vec<int8_t, 8> c0 =
+                                        *reinterpret_cast<const sycl::vec<int8_t, 8>*>(kcp + k * 16);
+                                    const sycl::vec<int8_t, 8> c1 =
+                                        *reinterpret_cast<const sycl::vec<int8_t, 8>*>(kcp + k * 16 + 8);
+                                    sycl::vec<uint16_t, 8> h0, h1;
+#pragma unroll
+                                    for (int e = 0; e < 8; ++e) {
+                                        h0[e] = sycl::bit_cast<uint16_t>(sycl::half(float(c0[e])));
+                                        h1[e] = sycl::bit_cast<uint16_t>(sycl::half(float(c1[e])));
+                                    }
+                                    *reinterpret_cast<sycl::vec<uint16_t, 8>*>(reinterpret_cast<uint16_t*>(my_bk + lane * 16)) = h0;
+                                    *reinterpret_cast<sycl::vec<uint16_t, 8>*>(reinterpret_cast<uint16_t*>(my_bk + lane * 16 + 8)) = h1;
+                                    sycl::group_barrier(sg);
+                                    TB mb;
+                                    mx::joint_matrix_load(sg, mb, lp_h(my_bk), 16);
+#pragma unroll
+                                    for (int r = 0; r < R; ++r) {
+                                        const int qr = sycl::min(qi0 + r, rows - 1);
+#pragma unroll
+                                        for (int lv = 0; lv < 2; ++lv) {
+                                            const sycl::half* base =
+                                                reinterpret_cast<const sycl::half*>(q16 + (((size_t) qr * n_kv + kvh) * 2 + lv) * (G * D));
+                                            TA ma;
+                                            mx::joint_matrix_load(sg, ma, gp_h(base + k * 16), D);
+                                            mx::joint_matrix_mad(sg, bacc[r], ma, mb, bacc[r]);
+                                        }
+                                    }
+                                    sycl::group_barrier(sg);
+                                }
+#pragma unroll
+                                for (int r = 0; r < R; ++r) {
+                                    mx::joint_matrix_store(sg, bacc[r], lp_f(my_t), 8, mx::layout::row_major);
+                                    sycl::group_barrier(sg);
+#pragma unroll
+                                    for (int hd = 0; hd < G; ++hd)
+                                        qscore[r][hd] = sycl::fma(my_t[hd * 8 + lane], sc_k, qscore[r][hd]);
+                                    sycl::group_barrier(sg);
                                 }
                             }
-                            sycl::group_barrier(sg);
-                        }
-                        float* my_t = tmp + s * 64;
 #pragma unroll
-                        for (int r = 0; r < R; ++r) {
-                            const bool in = o >= 0 && ((bm[r * WW + (o >> 5)] >> (o & 31)) & 1u);
-                            mx::joint_matrix_store(sg, acc[r], lp_f(my_t), 8, mx::layout::row_major);
-                            sycl::group_barrier(sg);
+                            for (int r = 0; r < R; ++r) {
+                                const bool in = o >= 0 && ((bm[r * WW + (o >> 5)] >> (o & 31)) & 1u);
 #pragma unroll
-                            for (int hd = 0; hd < G; ++hd)
-                                sc[(r * G + hd) * SS + s * 8 + lane] = in ? my_t[hd * 8 + lane] * scale : -kFltMax;
-                            sycl::group_barrier(sg);
+                                for (int hd = 0; hd < G; ++hd)
+                                    sc[(r * G + hd) * SS + s * 8 + lane] = in ? qscore[r][hd] * scale : -kFltMax;
+                            }
+                        } else {
+                            const uint16_t* kp = keys + k_row * kv_row + (size_t) kvh * D;
+                            TC acc[R];
+#pragma unroll
+                            for (int r = 0; r < R; ++r) mx::joint_matrix_fill(sg, acc[r], 0.0f);
+#pragma unroll 1
+                            for (int k = 0; k < D / 16; ++k) {
+                                const sycl::vec<uint16_t, 8> v0 = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(kp + k * 16);
+                                const sycl::vec<uint16_t, 8> v1 = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(kp + k * 16 + 8);
+                                *reinterpret_cast<sycl::vec<uint16_t, 8>*>(reinterpret_cast<uint16_t*>(my_bk + lane * 16)) = v0;
+                                *reinterpret_cast<sycl::vec<uint16_t, 8>*>(reinterpret_cast<uint16_t*>(my_bk + lane * 16 + 8)) = v1;
+                                sycl::group_barrier(sg);
+                                TB mb;
+                                mx::joint_matrix_load(sg, mb, lp_h(my_bk), 16);
+#pragma unroll
+                                for (int r = 0; r < R; ++r) {
+                                    const int qr = sycl::min(qi0 + r, rows - 1);
+#pragma unroll
+                                    for (int lv = 0; lv < 2; ++lv) {
+                                        const sycl::half* base =
+                                            reinterpret_cast<const sycl::half*>(q16 + (((size_t) qr * n_kv + kvh) * 2 + lv) * (G * D));
+                                        TA ma;
+                                        mx::joint_matrix_load(sg, ma, gp_h(base + k * 16), D);
+                                        mx::joint_matrix_mad(sg, acc[r], ma, mb, acc[r]);
+                                    }
+                                }
+                                sycl::group_barrier(sg);
+                            }
+#pragma unroll
+                            for (int r = 0; r < R; ++r) {
+                                const bool in = o >= 0 && ((bm[r * WW + (o >> 5)] >> (o & 31)) & 1u);
+                                mx::joint_matrix_store(sg, acc[r], lp_f(my_t), 8, mx::layout::row_major);
+                                sycl::group_barrier(sg);
+#pragma unroll
+                                for (int hd = 0; hd < G; ++hd)
+                                    sc[(r * G + hd) * SS + s * 8 + lane] = in ? my_t[hd * 8 + lane] * scale : -kFltMax;
+                                sycl::group_barrier(sg);
+                            }
                         }
                     }
                     sycl::group_barrier(wg);
@@ -1031,6 +1107,7 @@ void attend_prompt_tile_sg8(void* stream, const float* qp, const uint16_t* keys,
                     }
                     first_step = false;
                     sycl::half* my_sv = sv + s * 512;
+                    sycl::half* my_sv_lo = reinterpret_cast<sycl::half*>(sc) + s * 512;
                     sycl::half* pt_h = reinterpret_cast<sycl::half*>(pt);
 #pragma unroll 1
                     for (int kc = 0; kc < SS / 16; ++kc) {
@@ -1039,14 +1116,35 @@ void attend_prompt_tile_sg8(void* stream, const float* qp, const uint16_t* keys,
                             const int cl = cc * 8 + lane;
                             const int j = u0 + kc * 16 + cl;
                             const int o = j < n_u ? int(ls[j]) : 0;
-                            const uint16_t* vp = vals + (size_t) (w0 + o) * kv_row + (size_t) kvh * D + s * 32;
+                            const size_t v_row = (size_t) (w0 + o);
+                            if constexpr (IS_Q8) {
+                                // Sub-group s owns dims s*32 .. s*32+31, which is Q8_0 block s.
+                                const int8_t* vcp = vq8.codes + v_row * v_cs + (size_t) kvh * D + s * 32;
+                                const float sc_v =
+                                    half_to_float(kv_q8_finite_hbits(vq8.scales[v_row * v_ss + (size_t) kvh * (D >> 5) + s]));
 #pragma unroll
-                            for (int dt = 0; dt < 4; ++dt) {
-                                const sycl::vec<uint16_t, 8> vv =
-                                    *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(vp + dt * 8);
+                                for (int dt = 0; dt < 4; ++dt) {
+                                    const sycl::vec<int8_t, 8> cv =
+                                        *reinterpret_cast<const sycl::vec<int8_t, 8>*>(vcp + dt * 8);
 #pragma unroll
-                                for (int e = 0; e < 8; ++e)
-                                    my_sv[(dt * 8 + e) * 16 + cl] = sycl::bit_cast<sycl::half>(vv[e]);
+                                    for (int e = 0; e < 8; ++e) {
+                                        const float v_f = float(cv[e]) * sc_v;
+                                        const sycl::half v_hi = sycl::half(v_f);
+                                        const sycl::half v_lo = sycl::half(v_f - float(v_hi));
+                                        my_sv[(dt * 8 + e) * 16 + cl] = v_hi;
+                                        my_sv_lo[(dt * 8 + e) * 16 + cl] = v_lo;
+                                    }
+                                }
+                            } else {
+                                const uint16_t* vp = vals + v_row * kv_row + (size_t) kvh * D + s * 32;
+#pragma unroll
+                                for (int dt = 0; dt < 4; ++dt) {
+                                    const sycl::vec<uint16_t, 8> vv =
+                                        *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(vp + dt * 8);
+#pragma unroll
+                                    for (int e = 0; e < 8; ++e)
+                                        my_sv[(dt * 8 + e) * 16 + cl] = sycl::bit_cast<sycl::half>(vv[e]);
+                                }
                             }
                         }
                         sycl::group_barrier(sg);
@@ -1061,6 +1159,13 @@ void attend_prompt_tile_sg8(void* stream, const float* qp, const uint16_t* keys,
 #pragma unroll
                             for (int p = 0; p < 4; ++p)
                                 mx::joint_matrix_mad(sg, acc_o[p][dt], ma[p], mb, acc_o[p][dt]);
+                            if constexpr (IS_Q8) {
+                                TB mb_lo;
+                                mx::joint_matrix_load(sg, mb_lo, lp_h(my_sv_lo + (8 * dt) * 16), 16);
+#pragma unroll
+                                for (int p = 0; p < 4; ++p)
+                                    mx::joint_matrix_mad(sg, acc_o[p][dt], ma[p], mb_lo, acc_o[p][dt]);
+                            }
                         }
                         sycl::group_barrier(sg);
                     }
@@ -1585,14 +1690,19 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         }
         attend_merge(stream, part_acc, part_m, part_l, out, n_chunks, dim, n_head, rows);
     } else {
-        if (!is_q8 && G == 8 && dim == 256 && ring == 0 && pattn_on(stream)) {
+        if (G == 8 && dim == 256 && ring == 0 && pattn_on(stream)) {
             const sycl::device dev = strata::sycl_dev::q(stream).q.get_device();
-            if (strata::poly::xe::has_2d_block_io(dev)) {
+            if (!is_q8 && strata::poly::xe::has_2d_block_io(dev)) {
                 attend_prompt_tile(stream, q, keys, vals, sel_ids, sel_cap, sel_count, out, n_head, n_kv, rows, scale);
                 return;
             }
-            if (strata::poly::xe::has_xmx_fp16_n8(dev)) {
-                attend_prompt_tile_sg8(stream, q, keys, vals, sel_ids, sel_cap, sel_count, out, n_head, n_kv, rows, scale);
+            if (!strata::poly::xe::has_2d_block_io(dev) && strata::poly::xe::has_xmx_fp16_n8(dev)) {
+                if (is_q8)
+                    attend_prompt_tile_sg8<true>(stream, q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count, out,
+                                                 n_head, n_kv, rows, scale);
+                else
+                    attend_prompt_tile_sg8<false>(stream, q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count, out,
+                                                  n_head, n_kv, rows, scale);
                 return;
             }
         }

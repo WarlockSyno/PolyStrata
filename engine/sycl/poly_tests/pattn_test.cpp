@@ -7,6 +7,7 @@
 // the output measured) or the float kernel's past 1e-5.  Then times both kernels at the prompt's shape (1,024 rows of
 // 2,050 cells, selections that overlap as the model's do).
 #include "poly/qwen4_kernels.hpp"
+#include "strata/poly/kernels.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -209,6 +210,157 @@ int main() {
         strata::poly::q4_sycl_pattn_force(-1);
         strata::poly::q4_attn_vahead_force(-1);
         sycl::free(dq, q), sycl::free(dout, q), sycl::free(dsel, q), sycl::free(dcnt, q);
+    }
+    // Q8_0 cache accuracy and timing (attend_prompt_tile_sg8<true> on DG2, fallback on Xe2)
+    {
+        const size_t kv_stride = size_t(n_kv) * dim, nb_row = kv_stride / 32;
+        auto* dkf = sycl::malloc_device<float>(kf.size(), q);
+        auto* dvf = sycl::malloc_device<float>(vf.size(), q);
+        auto* dkc = sycl::malloc_device<int8_t>(kf.size(), q);
+        auto* dks = sycl::malloc_device<uint16_t>(size_t(cells) * nb_row, q);
+        auto* dvc = sycl::malloc_device<int8_t>(vf.size(), q);
+        auto* dvs = sycl::malloc_device<uint16_t>(size_t(cells) * nb_row, q);
+        q.memcpy(dkf, kf.data(), kf.size() * 4).wait();
+        q.memcpy(dvf, vf.data(), vf.size() * 4).wait();
+        strata::poly::store_q8(dkf, dkc, dks, int(kv_stride), 0, cells, nullptr);
+        strata::poly::store_q8(dvf, dvc, dvs, int(kv_stride), 0, cells, nullptr);
+        q.wait();
+        const Kvq8 kq8{dkc, dks, kv_stride}, vq8{dvc, dvs, kv_stride};
+        std::vector<int8_t> hkc(kf.size()), hvc(vf.size());
+        std::vector<uint16_t> hks(size_t(cells) * nb_row), hvs(size_t(cells) * nb_row);
+        q.memcpy(hkc.data(), dkc, hkc.size()).wait();
+        q.memcpy(hks.data(), dks, hks.size() * 2).wait();
+        q.memcpy(hvc.data(), dvc, hvc.size()).wait();
+        q.memcpy(hvs.data(), dvs, hvs.size() * 2).wait();
+        std::vector<double> kd(kf.size()), vd(vf.size());
+        for (size_t i = 0; i < kf.size(); ++i) {
+            kd[i] = double(hkc[i]) * double(float(sycl::bit_cast<sycl::half>(hks[i / 32])));
+            vd[i] = double(hvc[i]) * double(float(sycl::bit_cast<sycl::half>(hvs[i / 32])));
+        }
+        for (float qmag : {1.0f, 4.0f}) {
+            const int rows = 46;
+            std::vector<float> qh(size_t(rows) * n_head * dim);
+            for (auto& v : qh) v = nd(rng) * qmag;
+            std::vector<int32_t> sel(size_t(rows) * sel_cap, -1), cnt(rows), ids;
+            for (int r = 0; r < rows; ++r) {
+                const int p = r < 8 ? 100 + 37 * r : 2047 + (r * 41) % 2040;
+                select(p, ids);
+                cnt[r] = int(ids.size());
+                std::copy(ids.begin(), ids.end(), sel.begin() + size_t(r) * sel_cap);
+            }
+            auto* dq = sycl::malloc_device<float>(qh.size(), q);
+            auto* dout = sycl::malloc_device<float>(qh.size(), q);
+            auto* dsel = sycl::malloc_device<int32_t>(sel.size(), q);
+            auto* dcnt = sycl::malloc_device<int32_t>(rows, q);
+            q.memcpy(dq, qh.data(), qh.size() * 4).wait();
+            q.memcpy(dsel, sel.data(), sel.size() * 4).wait();
+            q.memcpy(dcnt, cnt.data(), rows * 4).wait();
+            std::vector<float> o_f32(qh.size()), o_xmx(qh.size());
+            for (int x : {0, 1}) {
+                strata::poly::q4_sycl_pattn_force(x);
+                strata::poly::q4_attn_vahead_force(0);
+                q.memset(dout, 0xff, qh.size() * 4).wait();
+                strata::poly::q4_qsa_attend(dq, nullptr, nullptr, kq8, vq8, dsel, sel_cap, dcnt, dout, nullptr, 0, dim,
+                                            n_head, n_kv, rows, scale, 0, nullptr);
+                q.wait();
+                q.memcpy((x ? o_xmx : o_f32).data(), dout, qh.size() * 4).wait();
+            }
+            strata::poly::q4_attn_vahead_force(-1);
+            double e_f32 = 0, e_xmx = 0, mag = 0;
+            for (int r = 0; r < rows; ++r)
+                for (int h = 0; h < n_head; ++h) {
+                    const int kvh = h / (n_head / n_kv);
+                    std::vector<double> s(cnt[r]);
+                    double mx = -1e300;
+                    for (int i = 0; i < cnt[r]; ++i) {
+                        const int c = sel[size_t(r) * sel_cap + i];
+                        double d = 0;
+                        for (int j = 0; j < dim; ++j)
+                            d += double(qh[(size_t(r) * n_head + h) * dim + j]) * kd[(size_t(c) * n_kv + kvh) * dim + j];
+                        s[i] = d * scale;
+                        mx = std::max(mx, s[i]);
+                    }
+                    double l = 0;
+                    for (auto& v : s) l += (v = std::exp(v - mx));
+                    for (int j = 0; j < dim; ++j) {
+                        double o = 0;
+                        for (int i = 0; i < cnt[r]; ++i)
+                            o += s[i] * vd[(size_t(sel[size_t(r) * sel_cap + i]) * n_kv + kvh) * dim + j];
+                        o /= l;
+                        const size_t at = (size_t(r) * n_head + h) * dim + j;
+                        mag = std::max(mag, std::fabs(o));
+                        e_f32 = std::max(e_f32, std::fabs(o - o_f32[at]));
+                        const double ex = std::fabs(o - o_xmx[at]);
+                        e_xmx = std::isfinite(o_xmx[at]) ? std::max(e_xmx, ex) : 1e30;
+                    }
+                }
+            const bool ok = e_xmx <= 2e-4 * mag && e_f32 <= 1e-5 * mag;
+            std::printf("pattn q8_0 q x%.0f: max |out| %.4f, float err %.3e, dpas err %.3e (%.2e of max) %s\n", qmag,
+                        mag, e_f32, e_xmx, e_xmx / mag, ok ? "ok" : "FAIL");
+            bad += !ok;
+            sycl::free(dq, q), sycl::free(dout, q), sycl::free(dsel, q), sycl::free(dcnt, q);
+        }
+        // Q8_0 timing at 1,024 rows of 2,050 cells
+        {
+            const int rows = 1024;
+            std::vector<float> qh(size_t(rows) * n_head * dim);
+            for (auto& v : qh) v = nd(rng);
+            std::vector<int> core, pool;
+            {
+                std::vector<int> b(767);
+                for (int i = 0; i < 767; ++i) b[i] = i;
+                std::shuffle(b.begin(), b.end(), rng);
+                core.assign(b.begin(), b.begin() + 448);
+                pool.assign(b.begin() + 448, b.begin() + 608);
+            }
+            std::vector<int32_t> sel(size_t(rows) * sel_cap, -1), cnt(rows), ids;
+            for (int r = 0; r < rows; ++r) {
+                const int p = 3072 + r;
+                std::vector<int> bl = core, pl = pool;
+                std::shuffle(pl.begin(), pl.end(), rng);
+                bl.insert(bl.end(), pl.begin(), pl.begin() + 64);
+                std::sort(bl.begin(), bl.end());
+                ids.clear();
+                for (int x : bl)
+                    for (int c = 0; c < blk; ++c) ids.push_back(x * blk + c);
+                const int nv = (p + 1) / blk;
+                for (int c = 0; c < (p + 1) % blk; ++c) ids.push_back(nv * blk + c);
+                cnt[r] = int(ids.size());
+                std::copy(ids.begin(), ids.end(), sel.begin() + size_t(r) * sel_cap);
+            }
+            auto* dq = sycl::malloc_device<float>(qh.size(), q);
+            auto* dout = sycl::malloc_device<float>(qh.size(), q);
+            auto* dsel = sycl::malloc_device<int32_t>(sel.size(), q);
+            auto* dcnt = sycl::malloc_device<int32_t>(rows, q);
+            q.memcpy(dq, qh.data(), qh.size() * 4).wait();
+            q.memcpy(dsel, sel.data(), sel.size() * 4).wait();
+            q.memcpy(dcnt, cnt.data(), rows * 4).wait();
+            double keys = 0;
+            for (int c : cnt) keys += c;
+            for (int x : {0, 1, 0, 1}) {
+                strata::poly::q4_sycl_pattn_force(x);
+                strata::poly::q4_attn_vahead_force(0);
+                for (int w = 0; w < 2; ++w)
+                    strata::poly::q4_qsa_attend(dq, nullptr, nullptr, kq8, vq8, dsel, sel_cap, dcnt, dout, nullptr, 0,
+                                                dim, n_head, n_kv, rows, scale, 0, nullptr);
+                q.wait();
+                const int reps = 5;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < reps; ++i)
+                    strata::poly::q4_qsa_attend(dq, nullptr, nullptr, kq8, vq8, dsel, sel_cap, dcnt, dout, nullptr, 0,
+                                                dim, n_head, n_kv, rows, scale, 0, nullptr);
+                q.wait();
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
+                const double tf = 4.0 * keys * n_head * dim / (ms * 1e-3) / 1e12;
+                std::printf("pattn q8_0 timing %s: %d rows, %.0f cells a row: %.3f ms a launch, %.2f TFLOP/s\n",
+                            x ? "dpas       " : "float      ", rows, keys / rows, ms, tf);
+            }
+            strata::poly::q4_sycl_pattn_force(-1);
+            strata::poly::q4_attn_vahead_force(-1);
+            sycl::free(dq, q), sycl::free(dout, q), sycl::free(dsel, q), sycl::free(dcnt, q);
+        }
+        sycl::free(dkf, q), sycl::free(dvf, q);
+        sycl::free(dkc, q), sycl::free(dks, q), sycl::free(dvc, q), sycl::free(dvs, q);
     }
     sycl::free(dk, q), sycl::free(dv, q);
     std::printf(bad ? "pattn_test: FAIL\n" : "pattn_test: PASS\n");
