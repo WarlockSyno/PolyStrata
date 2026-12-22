@@ -2355,8 +2355,15 @@ sycl::half* kept_halves(const void* w, int type, int64_t rows, int64_t cols, voi
     if (it != kept.end()) return it->second;
     if (!asked) {
         asked = true;
+        const char* env_f16 = std::getenv("STRATA_SYCL_MMQ_F16");
+        const bool forced_on = env_f16 && env_f16[0] == '1';
         size_t free_b = 0, total_b = 0;
-        if (strata::gpu::mem_get_info(&free_b, &total_b) == strata::gpu::kSuccess) room = free_b > (1ull << 30) ? free_b - (1ull << 30) : 0;
+        int uma = 0;
+        (void) strata::gpu::device_integrated(&uma, 0);
+        if (strata::gpu::mem_get_info(&free_b, &total_b) == strata::gpu::kSuccess) {
+            if (!forced_on && !uma && total_b <= (10ull << 30)) room = 0;
+            else room = free_b > (1ull << 30) ? free_b - (1ull << 30) : 0;
+        }
     }
     const size_t bytes = size_t(rows) * size_t(cols) * sizeof(sycl::half);
     sycl::half* h = used + bytes <= room ? sycl::malloc_device<sycl::half>(size_t(rows) * size_t(cols), q(stream).q) : nullptr;
