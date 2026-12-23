@@ -480,7 +480,14 @@ void Lfm2Moe::layer_head(Layer& L, int il, int n) {
     }
 }
 
-void Lfm2Moe::layer_tail(Layer&, int, int n) { axpy(fo_, 1.f, r_, n * n_embd_, true, st_); }
+void Lfm2Moe::layer_tail(Layer&, int, int n) {
+    if (moe_left_) {
+        moe_left_ = false;
+        moe_sum(d_, d_wts_, r_, n_embd_, n_used_, n, st_);
+        return;
+    }
+    axpy(fo_, 1.f, r_, n * n_embd_, true, st_);
+}
 
 void Lfm2Moe::output_rows(int first, int rows, float* h) {
     rms_norm(r_ + (size_t) first * n_embd_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
@@ -520,6 +527,7 @@ bool Lfm2Moe::route_card(int il, int n, int32_t* ids, float* w) {
 
 // No shared expert: the routed experts' sum starts from nothing.
 void Lfm2Moe::moe_shared(const Layer&, int, int n) {
+    if (moe_sum_later(n)) return;
     ck(cudaMemsetAsync(fo_, 0, (size_t) n * n_embd_ * sizeof(float), cs(st_)), "experts");
 }
 

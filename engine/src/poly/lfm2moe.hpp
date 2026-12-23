@@ -33,6 +33,9 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
+    bool moe_sum_later(int n) const override {
+        return n >= 1 && whole_rec_ && !bell_ && all_cached() && !rows_of_;
+    }
     void moe_shared(const Layer& L, int il, int n) override;
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
