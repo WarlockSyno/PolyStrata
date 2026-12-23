@@ -23,6 +23,9 @@
 SYCL_EXTERNAL strata::poly::xe::i8v __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, strata::poly::xe::s8v,
                                                                                   strata::poly::xe::i8v,
                                                                                   strata::poly::xe::i8v, int32_t);
+SYCL_EXTERNAL strata::poly::xe::f8v __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, strata::poly::xe::i8v,
+                                                                                  strata::poly::xe::i8v,
+                                                                                  strata::poly::xe::f8v, int32_t);
 #else
 inline strata::poly::xe::i8v __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, strata::poly::xe::s8v,
                                                                            strata::poly::xe::i8v, strata::poly::xe::i8v c,
@@ -1134,6 +1137,203 @@ void attn_part_xmx_t(unsigned gx, unsigned gy, void* st, const float* q, const v
         });
     });
 }
+
+inline bool df2_has_matrix(const sycl::device& d, sycl::ext::oneapi::experimental::matrix::matrix_type at,
+                           sycl::ext::oneapi::experimental::matrix::matrix_type bt, size_t n, size_t k) {
+    try {
+        for (const auto& c : d.get_info<sycl::ext::oneapi::experimental::info::device::matrix_combinations>())
+            if (c.atype == at && c.btype == bt && c.nsize == n && c.ksize == k) return true;
+    } catch (...) {
+    }
+    return false;
+}
+
+inline strata::poly::xe::f8v dg2_dpas_bf16(strata::poly::xe::i8v a, strata::poly::xe::i8v b,
+                                           strata::poly::xe::f8v c) {
+#ifdef __SYCL_DEVICE_ONLY__
+    return __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, a, b, c, kBf16AB);
+#else
+    (void) a;
+    (void) b;
+    std::abort();
+    return c;
+#endif
+}
+
+// DG2 / Alchemist (SIMD8, dpas 8 x 8 x 16, bf16 in, float sums): no 2D block loads needed (uses SLM like Xe2).
+// A tile of 32 queries is 4 sub-groups of 8 queries each; for dpas.8x8x16 with reqd_sub_group_size(8):
+//   A (i8v): lane k (0..7), element r (0..7) holds packed bf16 pair (A[r][2*k], A[r][2*k+1]).
+//   B (i8v): lane n (0..7), element i (0..7) holds packed bf16 pair (B[2*i][n], B[2*i+1][n]).
+//   C/D (f8v): lane n (0..7), element r (0..7) holds C[r][n].
+template <bool KV_BF16, int QT>
+void attn_part_xmx_dg2_t(unsigned gx, unsigned gy, void* st, const float* q, const void* kring, const void* vring,
+                         const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots, int window,
+                         int n_heads, int n_kv, int q_tiles, int n_blk, int is_causal, float* part, const int64_t* tag,
+                         const int32_t* epoch_ptr) {
+    Q(st).submit([&](sycl::handler& hd) {
+        Local<uint32_t> lK(sycl::range<1>(kAttnChunk * kKPitch), hd), lV(sycl::range<1>(kAttnChunk / 2 * kHd), hd);
+        Local<unsigned char> lvalid(sycl::range<1>(kAttnChunk), hd);
+        hd.parallel_for(G(gx / QT, gy, 32 * QT), [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(8)]] {
+            using namespace strata::poly::xe;
+            const Cu cu{it};
+            uint32_t* Ks = ptr(lK);
+            uint32_t* Vp = ptr(lV);
+            unsigned char* kvalid = ptr(lvalid);
+            const int chunk = cu.by(), tid = cu.tx();
+            const int tile_idx = cu.bx() * QT + (tid >> 5);
+            const int sgi = (tid >> 3) & 3, lane = tid & 7;
+            const int kvh = tile_idx / q_tiles, qt = tile_idx % q_tiles;
+            const int gqa = q_tiles * 4, n_tiles = n_kv * q_tiles;
+            const int s = *anchor_pos;
+            const int lo = (window > 0 && s - (window - 1) > 0) ? s - (window - 1) : 0;
+            const int nctx = s - lo;
+            const int nkeys = nctx + n_blk;
+            const int k_begin = chunk * kAttnChunk;
+            const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
+            float* const pbase = part + (((size_t) chunk * n_tiles + tile_idx) * 32) * 130;
+            if (k_begin >= nkeys) return;
+
+            auto load = [&](int k, int d0, uint32_t (&kw)[8], uint32_t (&vw)[8]) {
+                if (k < nctx && KV_BF16) {
+                    const size_t off = ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * kHd + d0;
+                    const uint32_t* kp = reinterpret_cast<const uint32_t*>(static_cast<const uint16_t*>(kring) + off);
+                    const uint32_t* vp = reinterpret_cast<const uint32_t*>(static_cast<const uint16_t*>(vring) + off);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) kw[j] = kp[j], vw[j] = vp[j];
+                } else if (k < nkeys) {
+                    const float *kf, *vf;
+                    if (k < nctx) {
+                        const size_t off = ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * kHd + d0;
+                        kf = static_cast<const float*>(kring) + off;
+                        vf = static_cast<const float*>(vring) + off;
+                    } else {
+                        const size_t off = ((size_t) (k - nctx) * n_kv + kvh) * kHd + d0;
+                        kf = kblk + off;
+                        vf = vblk + off;
+                    }
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) kw[j] = f2bf2(kf[2 * j], kf[2 * j + 1]), vw[j] = f2bf2(vf[2 * j], vf[2 * j + 1]);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) kw[j] = 0u, vw[j] = 0u;
+                }
+            };
+            for (int i = tid; i < kAttnChunk / 2 * 8; i += 32 * QT) {
+                const int p = i >> 3, d0 = (i & 7) * 16, t = 2 * p;
+                uint32_t kw0[8], vw0[8], kw1[8], vw1[8];
+                load(k_begin + t, d0, kw0, vw0);
+                load(k_begin + t + 1, d0, kw1, vw1);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) Ks[t * kKPitch + d0 / 2 + j] = kw0[j], Ks[(t + 1) * kKPitch + d0 / 2 + j] = kw1[j];
+                uint32_t* vd = Vp + p * kHd + d0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    vd[2 * j] = (vw0[j] & 0xffffu) | (vw1[j] << 16);
+                    vd[2 * j + 1] = (vw0[j] >> 16) | (vw1[j] & 0xffff0000u);
+                }
+            }
+            for (int i = tid; i < kAttnChunk; i += 32 * QT) {
+                const int k = k_begin + i;
+                kvalid[i] = (tag == nullptr || k >= nctx || k >= nkeys)
+                                  ? 1
+                                  : (tag[(lo + k) % ring_slots] == (ep | (int64_t) (lo + k)) ? 1 : 0);
+            }
+            sync_block(it);
+
+            // S = Q x K^T: lane = key nt * 8 + lane, element r = query.
+            // Stream ks outside to keep GRF usage well below 128 on DG2.
+            const float scale = sycl::rsqrt((float) kHd);
+            f8v sc[8];
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) sc[nt] = 0.0f;
+#pragma unroll
+            for (int ks = 0; ks < kHd / 16; ++ks) {
+                i8v a_ks;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int row = (sgi * 8 + r) >> 2;
+                    const float* qp = q + ((size_t) row * n_heads + kvh * gqa + qt * 4 + (r & 3)) * kHd + ks * 16 + 2 * lane;
+                    a_ks[r] = (int) f2bf2(row < n_blk ? qp[0] * scale : 0.0f, row < n_blk ? qp[1] * scale : 0.0f);
+                }
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    const uint32_t* kr = Ks + (nt * 8 + lane) * kKPitch + ks * 8;
+                    i8v b;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) b[i] = (int) kr[i];
+                    sc[nt] = dg2_dpas_bf16(a_ks, b, sc[nt]);
+                }
+            }
+            const auto sg = it.get_sub_group();
+            float m[8], l[8];
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int row = (sgi * 8 + r) >> 2;
+                float mx = -kInf;
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    const int t = nt * 8 + lane, k = k_begin + t;
+                    bool ok = (row < n_blk) && (k < nkeys);
+                    if (ok) {
+                        if (k < nctx) ok = (window <= 0 || (lo + k) > (s + row - window)) && (kvalid[t] != 0);
+                        else if (is_causal) ok = (k - nctx) <= row;
+                    }
+                    if (!ok) sc[nt][r] = -kInf;
+                    mx = sycl::fmax(mx, sc[nt][r]);
+                }
+#pragma unroll
+                for (int o = 4; o > 0; o >>= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, o));
+                m[r] = mx;
+            }
+            // Pack P into ap[4]: for kk (16 keys), lane k holds (P[r][16*kk + 2*k], P[r][16*kk + 2*k + 1]).
+            i8v ap[4];
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const float v0 = sc[2 * kk][r];
+                    const float v1 = sc[2 * kk + 1][r];
+                    const float p0 = (v0 == -kInf) ? 0.0f : sycl::exp(v0 - m[r]);
+                    const float p1 = (v1 == -kInf) ? 0.0f : sycl::exp(v1 - m[r]);
+                    sum += p0 + p1;
+                    const uint32_t b0 = (uint32_t) f2bf(p0);
+                    const uint32_t b1 = (uint32_t) f2bf(p1);
+                    const uint32_t src0 = (lane & 3) * 2;
+                    const uint32_t src1 = src0 + 1;
+                    const uint32_t lo0 = sycl::select_from_group(sg, b0, src0);
+                    const uint32_t hi0 = sycl::select_from_group(sg, b0, src1);
+                    const uint32_t lo1 = sycl::select_from_group(sg, b1, src0);
+                    const uint32_t hi1 = sycl::select_from_group(sg, b1, src1);
+                    const uint32_t lo_b = lane < 4 ? lo0 : lo1;
+                    const uint32_t hi_b = lane < 4 ? hi0 : hi1;
+                    ap[kk][r] = (int) (lo_b | (hi_b << 16));
+                }
+#pragma unroll
+                for (int o = 4; o > 0; o >>= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+                l[r] = sum;
+            }
+            // O = P x V: lane = dim dt * 8 + lane, element r = query
+            float* prow = pbase + (size_t) (sgi * 8) * 130;
+#pragma unroll
+            for (int dt = 0; dt < kHd / 8; ++dt) {
+                f8v o = 0.0f;
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    i8v b;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) b[i] = (int) Vp[(kk * 8 + i) * kHd + dt * 8 + lane];
+                    o = dg2_dpas_bf16(ap[kk], b, o);
+                }
+#pragma unroll
+                for (int r = 0; r < 8; ++r) prow[(size_t) r * 130 + 2 + dt * 8 + lane] = o[r];
+            }
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+                if (r == lane) prow[(size_t) r * 130] = m[r], prow[(size_t) r * 130 + 1] = l[r];
+        });
+    });
+}
 }  // namespace
 
 void attn_part_xmx(bool kv_bf16, unsigned gx, unsigned gy, void* st, const float* q, const void* kring,
@@ -1143,13 +1343,28 @@ void attn_part_xmx(bool kv_bf16, unsigned gx, unsigned gy, void* st, const float
     // STRATA_SYCL_DF2_ATTN_PAIR=0: a work-group a query tile (each tile loads the chunk's K and V itself)
     static const bool pair_env = [] { const char* e = std::getenv("STRATA_SYCL_DF2_ATTN_PAIR"); return !(e && e[0] == '0'); }();
     const bool pair = pair_arg < 0 ? pair_env : pair_arg != 0;
+    namespace mx = sycl::ext::oneapi::experimental::matrix;
+    const sycl::device d = Q(st).get_device();
+    const bool use_n16 = strata::poly::xe::has_2d_block_io(d) && strata::poly::xe::has_sg16_dpas(d) &&
+                         df2_has_matrix(d, mx::matrix_type::bf16, mx::matrix_type::bf16, 16, 16);
 #define STRATA_DF2_ATTN(B, T) attn_part_xmx_t<B, T>(gx, gy, st, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, \
                                 window, n_heads, n_kv, q_tiles, n_blk, is_causal, part, tag, epoch_ptr)
-    if (pair && q_tiles == 2 && gx % 2 == 0) {
-        if (kv_bf16) STRATA_DF2_ATTN(true, 2); else STRATA_DF2_ATTN(false, 2);
+#define STRATA_DF2_ATTN_DG2(B, T) attn_part_xmx_dg2_t<B, T>(gx, gy, st, q, kring, vring, kblk, vblk, anchor_pos, \
+                                    ring_slots, window, n_heads, n_kv, q_tiles, n_blk, is_causal, part, tag, epoch_ptr)
+    if (use_n16) {
+        if (pair && q_tiles == 2 && gx % 2 == 0) {
+            if (kv_bf16) STRATA_DF2_ATTN(true, 2); else STRATA_DF2_ATTN(false, 2);
+        } else {
+            if (kv_bf16) STRATA_DF2_ATTN(true, 1); else STRATA_DF2_ATTN(false, 1);
+        }
     } else {
-        if (kv_bf16) STRATA_DF2_ATTN(true, 1); else STRATA_DF2_ATTN(false, 1);
+        if (pair && q_tiles == 2 && gx % 2 == 0) {
+            if (kv_bf16) STRATA_DF2_ATTN_DG2(true, 2); else STRATA_DF2_ATTN_DG2(false, 2);
+        } else {
+            if (kv_bf16) STRATA_DF2_ATTN_DG2(true, 1); else STRATA_DF2_ATTN_DG2(false, 1);
+        }
     }
+#undef STRATA_DF2_ATTN_DG2
 #undef STRATA_DF2_ATTN
 }
 
@@ -1184,11 +1399,9 @@ void kv_ring_bf16(unsigned gx, unsigned gy, unsigned bx, void* st, const float* 
 bool xmx_bf16(void* st) {
     namespace mx = sycl::ext::oneapi::experimental::matrix;
     const sycl::device d = Q(st).get_device();
-    if (!strata::poly::xe::has_2d_block_io(d)) return false;
-    for (const auto& c : d.get_info<sycl::ext::oneapi::experimental::info::device::matrix_combinations>())
-        if (c.atype == mx::matrix_type::bf16 && c.btype == mx::matrix_type::bf16 && c.nsize == 16 && c.ksize == 16)
-            return true;
-    return false;
+    const bool n16 = strata::poly::xe::has_2d_block_io(d) && strata::poly::xe::has_sg16_dpas(d) &&
+                     df2_has_matrix(d, mx::matrix_type::bf16, mx::matrix_type::bf16, 16, 16);
+    return n16 || df2_has_matrix(d, mx::matrix_type::bf16, mx::matrix_type::bf16, 8, 16);
 }
 
 void attn_merge(unsigned gx, unsigned bx, void* st, const float* part, const int32_t* anchor_pos, int window,

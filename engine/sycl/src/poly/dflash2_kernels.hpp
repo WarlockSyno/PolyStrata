@@ -87,7 +87,7 @@ void attn_part_xmx(bool kv_bf16, unsigned gx, unsigned gy, void* st, const float
 void kv_ring_bf16(unsigned gx, unsigned gy, unsigned bx, void* st, const float* kin, const float* vin, const float* gk,
                   const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int heads,
                   float eps, int64_t* tag, const int32_t* epoch_ptr);
-// the device has bf16 dpas of 8 x 16 x 16 (the XMX attention's)
+// the device has bf16 dpas of 8 x 16 x 16 (Xe2) or 8 x 8 x 16 (DG2) (the XMX attention's)
 bool xmx_bf16(void* st);
 void attn_merge(unsigned gx, unsigned bx, void* st, const float* part, const int32_t* anchor_pos, int window,
                 int n_heads, int n_kv, int q_tiles, int n_blk, float* ao_out, int8_t* xq, float* xd);

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -19,7 +20,7 @@ namespace strata::gpu { sycl::queue& sycl_queue(void*); }
 int main() {
     namespace df2k = strata::poly::df2k;
     sycl::queue& q = strata::gpu::sycl_queue(nullptr);
-    if (!df2k::xmx_bf16(nullptr)) { std::printf("no bf16 dpas of 8 x 16 x 16: skipped\n"); return 77; }
+    if (!df2k::xmx_bf16(nullptr)) { std::printf("no bf16 dpas (8x16x16 or 8x8x16): skipped\n"); return 77; }
     constexpr int kHd = 128, n_heads = 16, n_kv = 2, q_tiles = 2, n_tiles = n_kv * q_tiles, window = 2048;
     constexpr int slots = 2064, chunks = 33, B = 8;
     const size_t part_n = size_t(chunks) * n_tiles * 32 * 130;
@@ -84,7 +85,65 @@ int main() {
                         }
                     }
     }
+    // Compare XMX against attn_part_f32 on active chunks/rows across all anchors (bf16=false, tags=true, causal=0/1)
+    std::vector<float> pf(part_n);
+    double max_abs_m = 0.0, max_abs_l = 0.0, max_abs_o = 0.0;
+    double max_rel_o = 0.0;
+    for (int s : {5, 100, 2047, 2050, 3000, 7777}) {
+        std::vector<int64_t> ht(slots);
+        for (int k = 0; k < slots; ++k) ht[k] = -1;
+        const int lo = std::max(0, s - (window - 1));
+        for (int pos = lo; pos < s; ++pos) ht[pos % slots] = (int64_t(3) << 32) | ((pos % 97 == 13) ? pos + 1 : pos);
+        q.memcpy(tag, ht.data(), slots * 8);
+        const int32_t m[2] = {s, 3};
+        q.memcpy(meta, m, 8).wait();
+        const int nkeys = (s - lo) + B;
+        const int active_chunks = std::min(chunks, (nkeys + 63) / 64);
+        for (int causal : {0, 1}) {
+            q.fill(part, -12345.f, part_n).wait();
+            df2k::attn_part_f32(n_tiles, chunks, 128, nullptr, q_d, kf, vf, kb, vb, meta, slots, window, n_heads, n_kv,
+                                q_tiles, B, causal, part, tag, meta + 1);
+            q.wait();
+            q.memcpy(pf.data(), part, part_n * 4).wait();
+            run(1, false, true, causal, B, p1);
+            for (int c = 0; c < active_chunks; ++c) {
+                for (int t = 0; t < n_tiles; ++t) {
+                    for (int qi = 0; qi < 32; ++qi) {
+                        const float* rf = &pf[((size_t(c) * n_tiles + t) * 32 + qi) * 130];
+                        const float* rx = &p1[((size_t(c) * n_tiles + t) * 32 + qi) * 130];
+                        if (std::isinf(rf[0]) && std::isinf(rx[0]) && rf[0] == rx[0]) continue;
+                        if (!std::isfinite(rf[0]) || !std::isfinite(rx[0])) { ++bad; continue; }
+                        max_abs_m = std::max(max_abs_m, (double) std::fabs(rf[0] - rx[0]));
+                        max_abs_l = std::max(max_abs_l, (double) std::fabs(rf[1] - rx[1]));
+                        for (int d = 0; d < kHd; ++d) {
+                            const double diff = std::fabs(rf[2 + d] - rx[2 + d]);
+                            max_abs_o = std::max(max_abs_o, diff);
+                            if (std::fabs(rf[2 + d]) > 1e-2f) max_rel_o = std::max(max_rel_o, diff / std::fabs(rf[2 + d]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("vs f32: max_abs_m=%.4g max_abs_l=%.4g max_abs_o=%.4g max_rel_o=%.4g\n",
+                max_abs_m, max_abs_l, max_abs_o, max_rel_o);
+    if (max_abs_m > 0.25 || max_abs_l > 2.0 || max_abs_o > 1.0) ++bad;
     // time a call, the window full (33 chunks), bf16 ring, tags on (as the drafter runs)
+    double us_f32 = 0.0;
+    {
+        std::vector<double> t;
+        for (int rep = 0; rep < 6; ++rep) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 200; ++i)
+                df2k::attn_part_f32(n_tiles, chunks, 128, nullptr, q_d, kf, vf, kb, vb, meta, slots, window, n_heads,
+                                    n_kv, q_tiles, B, 0, part, tag, meta + 1);
+            q.wait();
+            t.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 200);
+        }
+        std::sort(t.begin() + 1, t.end());
+        us_f32 = t[3];
+        std::printf("f32:    %.1f us a call\n", us_f32);
+    }
     double us[2];
     for (int pair : {0, 1, 0, 1}) {
         std::vector<double> t;
@@ -98,7 +157,7 @@ int main() {
         }
         std::sort(t.begin() + 1, t.end());
         us[pair] = t[3];
-        std::printf("pair %d: %.1f us a call\n", pair, us[pair]);
+        std::printf("pair %d: %.1f us a call (%.2fx vs f32)\n", pair, us[pair], us_f32 / us[pair]);
     }
     std::printf("%d of %d cases differ\n", bad, cases);
     for (void* p : {(void*) q_d, (void*) kf, (void*) vf, (void*) k16, (void*) v16, (void*) kb, (void*) vb, (void*) tag,
