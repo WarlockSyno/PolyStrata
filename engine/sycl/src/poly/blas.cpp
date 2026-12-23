@@ -317,16 +317,22 @@ sycl::event fused_p(sycl::queue& q, const sycl::half* qh, const sycl::half* K, i
 bool attend_batch_mkl(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t pos, int rows, float* score,
                       size_t score_floats, float* work, float* out, int dim, int n_head, int kv_heads, float scale,
                       void* stream) {
-    static const bool on = [] {   // STRATA_SYCL_ATTN_MKL=0: attend()'s kernel for a prompt batch too
+    static const int mkl_env = [] {   // STRATA_SYCL_ATTN_MKL=0: attend()'s kernel for a prompt batch too
         const char* v = std::getenv("STRATA_SYCL_ATTN_MKL");
-        return !(v && v[0] == '0');
+        if (!v || !v[0]) return -1;
+        return v[0] == '0' ? 0 : 1;
     }();
-    if (!on || !score || !work || rows <= 0 || n_head % kv_heads) return false;
+    if (mkl_env == 0 || !score || !work || rows <= 0 || n_head % kv_heads) return false;
     const int64_t most_keys = pos + rows;
     const auto fits = [&](int64_t tb, int64_t keys) { return size_t(n_head) * size_t(tb) * size_t(keys) * 3 / 2 + 64 <= score_floats; };
     if (!fits(1, most_keys)) return false;
     strata::sycl_dev::Q qq = strata::sycl_dev::q(stream);
     sycl::queue& sq = qq.q;
+    // On DG2 (!has_2d_block_io), fused_ok is false so oneMKL runs unfused per-group GEMMs + VRAM S/P roundtrips.
+    // For dim == 64 (per % 4 == 0), attend()'s SIMD16 flash kernel is +17..130% faster across all prompt lengths.
+    if (mkl_env == -1 && !strata::poly::xe::has_2d_block_io(sq.get_device()) && dim == 64 &&
+        (n_head / kv_heads) % 4 == 0)
+        return false;
     auto* qh = reinterpret_cast<sycl::half*>(work);
     const size_t nq = size_t(rows) * n_head * dim;
     const int group = n_head / kv_heads;
@@ -433,6 +439,240 @@ bool attend_batch_mkl(const float* q, const uint16_t* kc, const uint16_t* vc, in
         throw std::runtime_error(std::string("attend_batch (oneMKL): ") + e.what());
     }
     return true;
+}
+
+// Unified chunked prompt-batch attention using oneMKL + online softmax over contiguous logical key chunks.
+// Supports FP16 caches directly (zero-copy) or Q8_0 caches (dequantized once per chunk into kwork/vwork), plus
+// optional sliding window, ring-buffer wraparound, and learned per-head attention sinks.
+static bool attend_batch_chunked_mkl_impl(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8,
+                                          uint16_t* kwork, uint16_t* vwork, size_t work_halves, int64_t pos, int rows,
+                                          float* score, size_t score_floats, float* work, float* out, int dim,
+                                          int n_head, int kv_heads, float scale, int window, int ring,
+                                          const float* sinks, void* stream) {
+    static const int mkl_env = [] {
+        const char* v = std::getenv("STRATA_SYCL_ATTN_MKL");
+        if (!v || !v[0]) return -1;
+        return v[0] == '0' ? 0 : 1;
+    }();
+    const bool is_q8 = (kq8.codes && kq8.scales && vq8.codes && vq8.scales);
+    if (mkl_env == 0 || !score || !work || rows <= 0 || dim <= 0 || n_head <= 0 || kv_heads <= 0 || n_head % kv_heads)
+        return false;
+    if (is_q8 && (!kwork || !vwork)) return false;
+    if (!is_q8 && (!kc || !vc)) return false;
+    const size_t row_n = size_t(kv_heads) * size_t(dim);
+    if (is_q8 && ((row_n & 31) != 0 || work_halves < row_n)) return false;
+    const size_t ml_n = size_t(rows) * size_t(n_head);
+    if (score_floats <= 4 * ml_n + 64) return false;
+    const size_t usable_score = score_floats - 4 * ml_n;
+    const size_t max_k_for_1 = ((usable_score - 64) * 2) / (3 * size_t(n_head));
+    if (max_k_for_1 < 1) return false;
+    const int64_t total_end = pos + int64_t(rows);
+    if (total_end <= 0) return false;
+    const int64_t k_min = (window > 0 && pos >= window) ? (pos - window + 1) : 0;
+    const int64_t total_span = total_end - k_min;
+    if (total_span <= 0) return false;
+    const size_t cap_rows = is_q8 ? std::min(work_halves / row_n, max_k_for_1) : max_k_for_1;
+    const int64_t chunk_rows = int64_t(std::min(cap_rows, size_t(total_span)));
+    if (chunk_rows < 1) return false;
+
+    strata::sycl_dev::Q qq = strata::sycl_dev::q(stream);
+    sycl::queue& sq = qq.q;
+    if (mkl_env == -1 && !strata::poly::xe::has_2d_block_io(sq.get_device()) && dim == 64 &&
+        (n_head / kv_heads) % 4 == 0)
+        return false;
+    auto* qh = reinterpret_cast<sycl::half*>(work);
+    const size_t nq = size_t(rows) * size_t(n_head) * size_t(dim);
+    const int group = n_head / kv_heads;
+    float* ob = work + (nq + 1) / 2 + 16;
+    const int64_t ld_kv = int64_t(kv_heads) * dim, ld_q = int64_t(n_head) * dim;
+
+    float* m_run = score + usable_score;
+    float* l_run = m_run + ml_n;
+    float* m_cur = l_run + ml_n;
+    float* l_cur = m_cur + ml_n;
+
+    const auto fits = [&](int64_t tb, int64_t keys) {
+        return size_t(n_head) * size_t(tb) * size_t(keys) * 3 / 2 + 64 <= usable_score;
+    };
+    const auto dequant_chunk = [&](Kvq8 src, sycl::half* dst, int64_t rk0, int64_t klen) {
+        const size_t cs = src.rs ? src.rs : row_n;
+        const size_t ss = cs >> 5;
+        const int8_t* codes = src.codes + size_t(rk0) * cs;
+        const uint16_t* scales = src.scales + size_t(rk0) * ss;
+        qq.parallel_for(sycl::range<2>(size_t(klen), row_n), [=](sycl::id<2> id) {
+            const size_t r = id[0], c = id[1];
+            const uint16_t hb = scales[r * ss + (c >> 5)];
+            const uint16_t fin = (hb & 0x7c00u) == 0x7c00u ? 0u : hb;
+            const float sc = strata::sycl_dev::half_to_float(fin);
+            dst[r * row_n + c] = sycl::half(float(codes[r * cs + c]) * sc);
+        });
+    };
+    const auto to_halves = [&](int64_t b0, int64_t tb, sycl::half* at) {
+        const int64_t dd = dim, tbb = tb, ldq = ld_q;
+        const float* qb = q + b0 * ld_q;
+        qq.parallel_for(sycl::range<1>(size_t(n_head) * size_t(tb) * size_t(dim)), [=](sycl::id<1> id) {
+            const int64_t i = int64_t(id[0]), h = i / (tbb * dd), t = (i / dd) % tbb, j = i % dd;
+            at[i] = sycl::half(qb[t * ldq + h * dd + j] * scale);
+        });
+    };
+
+    using oneapi::mkl::transpose;
+    namespace blas = oneapi::mkl::blas::column_major;
+    const size_t merge_lx = size_t(std::min(dim, 256));
+    const int64_t winv = window > 0 ? int64_t(window) : 0;
+    try {
+        for (int64_t lk0 = k_min; lk0 < total_end;) {
+            const int64_t rk0 = ring > 0 ? (lk0 % int64_t(ring)) : lk0;
+            int64_t klen = std::min(chunk_rows, total_end - lk0);
+            if (ring > 0) klen = std::min(klen, int64_t(ring) - rk0);
+            const int64_t b_start = std::max<int64_t>(0, lk0 - pos);
+            const int64_t b_end = winv > 0 ? std::min<int64_t>(rows, lk0 + klen + winv - 1 - pos) : int64_t(rows);
+            if (b_start >= b_end) {
+                lk0 += klen;
+                continue;
+            }
+            const sycl::half* kh;
+            const sycl::half* vh;
+            if (is_q8) {
+                auto* kwh = reinterpret_cast<sycl::half*>(kwork);
+                auto* vwh = reinterpret_cast<sycl::half*>(vwork);
+                dequant_chunk(kq8, kwh, rk0, klen);
+                dequant_chunk(vq8, vwh, rk0, klen);
+                kh = kwh;
+                vh = vwh;
+            } else {
+                kh = reinterpret_cast<const sycl::half*>(kc) + size_t(rk0) * size_t(ld_kv);
+                vh = reinterpret_cast<const sycl::half*>(vc) + size_t(rk0) * size_t(ld_kv);
+            }
+            const int64_t lk0end = lk0 + klen;
+            for (int64_t b0 = b_start; b0 < b_end;) {
+                int64_t tb = b_end - b0;
+                while (tb > 1 && !fits(tb, klen)) tb = (tb + 1) / 2;
+                float* S = score;
+                auto* P = reinterpret_cast<sycl::half*>(score + size_t(n_head) * size_t(tb) * size_t(klen));
+                to_halves(b0, tb, qh);
+                for (int g = 0; g < kv_heads; ++g) {
+                    blas::gemm(sq, transpose::trans, transpose::nontrans, klen, int64_t(group) * tb, dim, 1.0f,
+                               kh + int64_t(g) * dim, ld_kv, qh + size_t(g) * group * size_t(tb) * size_t(dim), dim,
+                               0.0f, S + size_t(g) * group * size_t(tb) * size_t(klen), klen);
+                }
+                const int64_t nrow = int64_t(n_head) * tb;
+                const int64_t first = pos + b0;
+                const int64_t lk0v = lk0;
+                const bool all_causal = (lk0end <= first);
+                const bool all_win = (winv == 0) || (first + tb - winv <= lk0);
+                qq.parallel_for(sycl::nd_range<1>(size_t((nrow + 7) / 8) * 256, 256), [=](sycl::nd_item<1> it) STRATA_SG32 {
+                    const int64_t r = int64_t(it.get_global_id(0)) / 32;
+                    const int lane = int(it.get_local_id(0)) % 32;
+                    if (r >= nrow) return;
+                    const int64_t t = r % tb;
+                    const int64_t pt = first + t;
+                    const int64_t lo_t = (all_win || winv == 0 || pt < winv) ? 0 : (pt - winv + 1);
+                    const int64_t k_lo = all_win ? 0 : sycl::max<int64_t>(0, lo_t - lk0v);
+                    const int64_t k_hi = all_causal ? klen : sycl::min<int64_t>(klen, pt - lk0v + 1);
+                    const float* sr = S + size_t(r) * size_t(klen);
+                    sycl::half* pr = P + size_t(r) * size_t(klen);
+                    float m = -std::numeric_limits<float>::infinity();
+                    for (int64_t k = k_lo + lane; k < k_hi; k += 32) m = sycl::fmax(m, sr[k]);
+                    m = strata::sycl_dev::warp_max(m);
+                    float l = 0.0f;
+                    for (int64_t k = k_lo + lane; k < k_hi; k += 32) l += sycl::exp(sr[k] - m);
+                    l = strata::sycl_dev::warp_sum(l);
+                    for (int64_t k = lane; k < klen; k += 32)
+                        pr[k] = sycl::half((k >= k_lo && k < k_hi) ? sycl::exp(sr[k] - m) : 0.0f);
+                    if (lane == 0) {
+                        m_cur[r] = m;
+                        l_cur[r] = l;
+                    }
+                });
+                for (int g = 0; g < kv_heads; ++g) {
+                    blas::gemm(sq, transpose::nontrans, transpose::nontrans, dim, int64_t(group) * tb, klen, 1.0f,
+                               vh + int64_t(g) * dim, ld_kv, P + size_t(g) * group * size_t(tb) * size_t(klen), klen,
+                               0.0f, ob + size_t(g) * group * size_t(dim) * size_t(tb), dim);
+                }
+                const int64_t dd = dim, tbb = tb, ldq = ld_q, nh = n_head, b0v = b0;
+                const int64_t posv = pos;
+                const float* sinksp = sinks;
+                qq.parallel_for(sycl::nd_range<2>({size_t(nrow), merge_lx}, {1, merge_lx}), [=](sycl::nd_item<2> it) {
+                    const int64_t r = int64_t(it.get_group(0));
+                    const int64_t lid = int64_t(it.get_local_id(1));
+                    const int64_t h = r / tbb, t = r % tbb;
+                    const int64_t pt = posv + b0v + t;
+                    const int64_t lo_t = (winv > 0 && pt >= winv) ? (pt - winv + 1) : 0;
+                    const bool first_chunk = (lo_t >= lk0v);
+                    const bool last_chunk = (pt < lk0end);
+                    const size_t th = size_t(b0v + t) * size_t(nh) + size_t(h);
+                    const float mc = m_cur[r], lc = l_cur[r];
+                    const float* obr = ob + size_t(r) * size_t(dd);
+                    float* outr = out + size_t(b0v + t) * size_t(ldq) + size_t(h) * size_t(dd);
+                    if (first_chunk) {
+                        if (last_chunk) {
+                            if (sinksp) {
+                                const float sk = sinksp[h];
+                                const float mn = sycl::fmax(mc, sk);
+                                const float alpha = lc > 0.0f ? sycl::exp(mc - mn) : 0.0f;
+                                const float ln = lc * alpha + sycl::exp(sk - mn);
+                                const float scale_o = alpha / ln;
+                                for (int64_t j = lid; j < dd; j += int64_t(merge_lx)) outr[j] = obr[j] * scale_o;
+                            } else {
+                                const float inv = lc > 0.0f ? (1.0f / lc) : 0.0f;
+                                for (int64_t j = lid; j < dd; j += int64_t(merge_lx)) outr[j] = obr[j] * inv;
+                            }
+                        } else {
+                            for (int64_t j = lid; j < dd; j += int64_t(merge_lx)) outr[j] = obr[j];
+                            if (lid == 0) {
+                                m_run[th] = mc;
+                                l_run[th] = lc;
+                            }
+                        }
+                    } else {
+                        const float mo = m_run[th], lo = l_run[th];
+                        float mn = sycl::fmax(mo, mc);
+                        if (last_chunk && sinksp) mn = sycl::fmax(mn, sinksp[h]);
+                        const float alpha = lo > 0.0f ? sycl::exp(mo - mn) : 0.0f;
+                        const float beta = lc > 0.0f ? sycl::exp(mc - mn) : 0.0f;
+                        float ln = lo * alpha + lc * beta;
+                        if (last_chunk) {
+                            if (sinksp) ln += sycl::exp(sinksp[h] - mn);
+                            const float inv = ln > 0.0f ? (1.0f / ln) : 0.0f;
+                            for (int64_t j = lid; j < dd; j += int64_t(merge_lx))
+                                outr[j] = (outr[j] * alpha + obr[j] * beta) * inv;
+                        } else {
+                            for (int64_t j = lid; j < dd; j += int64_t(merge_lx))
+                                outr[j] = outr[j] * alpha + obr[j] * beta;
+                            sycl::group_barrier(it.get_group());
+                            if (lid == 0) {
+                                m_run[th] = mn;
+                                l_run[th] = ln;
+                            }
+                        }
+                    }
+                });
+                b0 += tb;
+            }
+            lk0 += klen;
+        }
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string("attend_batch_chunked (oneMKL): ") + e.what());
+    }
+    return true;
+}
+
+bool attend_batch_f16_chunked_mkl(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t pos, int rows,
+                                  float* score, size_t score_floats, float* work, float* out, int dim, int n_head,
+                                  int kv_heads, float scale, int window, int ring, const float* sinks, void* stream) {
+    return attend_batch_chunked_mkl_impl(q, kc, vc, Kvq8{}, Kvq8{}, nullptr, nullptr, 0, pos, rows, score,
+                                         score_floats, work, out, dim, n_head, kv_heads, scale, window, ring, sinks,
+                                         stream);
+}
+
+bool attend_batch_q8_chunked_mkl(const float* q, Kvq8 kq8, Kvq8 vq8, uint16_t* kwork, uint16_t* vwork,
+                                 size_t work_halves, int64_t pos, int rows, float* score, size_t score_floats,
+                                 float* work, float* out, int dim, int n_head, int kv_heads, float scale,
+                                 int window, int ring, const float* sinks, void* stream) {
+    return attend_batch_chunked_mkl_impl(q, nullptr, nullptr, kq8, vq8, kwork, vwork, work_halves, pos, rows, score,
+                                         score_floats, work, out, dim, n_head, kv_heads, scale, window, ring, sinks,
+                                         stream);
 }
 
 void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream) {

@@ -106,6 +106,3 @@ auto strata::poly::store_int8(float const*, signed char*, unsigned short*, int, 
 auto strata::poly::store_int8_at(float const*, signed char*, unsigned short*, int, int, int, long long const*, int, void*) -> void { strata_poly_sycl_unported("poly::store_int8_at"); }
 auto strata::poly::store_q4(float const*, strata::poly::block_q4_0*, int, long, int, void*) -> void { strata_poly_sycl_unported("poly::store_q4"); }
 auto strata::poly::store_q4_at(float const*, strata::poly::block_q4_0*, int, long long const*, int, int, void*) -> void { strata_poly_sycl_unported("poly::store_q4_at"); }
-auto strata::poly::store_q8(float const*, signed char*, unsigned short*, int, long, int, void*, unsigned long) -> void { strata_poly_sycl_unported("poly::store_q8"); }
-auto strata::poly::store_q8_at(float const*, signed char*, unsigned short*, int, long long const*, int, int, void*, unsigned long) -> void { strata_poly_sycl_unported("poly::store_q8_at"); }
-auto strata::poly::store_q8_rows(float const*, strata::poly::RowCaches const&, int, long long const*, int, void*) -> void { strata_poly_sycl_unported("poly::store_q8_rows"); }

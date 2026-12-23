@@ -380,6 +380,98 @@ void store_f16_at(const float* x, uint16_t* cache, int n, const long long* at, i
     });
 }
 
+namespace {
+// Bit-level NaN check (basic.cpp builds without -fp-model=precise).
+inline bool q8_isnan_bits(float x) {
+    return (sycl::bit_cast<uint32_t>(x) & 0x7fffffffu) > 0x7f800000u;
+}
+// Largest FP16 scale d where 127 * d <= 65504 (FP16 max) is 515.5f.
+inline float kv_q8_clamp_scale(float amax) {
+    constexpr float kMaxScale = 515.5f;  // floor_fp16(65504.0f / 127.0f)
+    if (q8_isnan_bits(amax) || !(amax > 0.0f)) return 0.0f;
+    return sycl::fmin(amax / 127.0f, kMaxScale);
+}
+inline uint16_t kv_q8_finite_hbits(uint16_t h) {
+    return (h & 0x7c00u) == 0x7c00u ? 0u : h;
+}
+inline int8_t kv_q8_quant_rint(float v, float id) {
+    if (q8_isnan_bits(v)) return 0;
+    float qv = sycl::rint(v * id);
+    qv = sycl::fmin(sycl::fmax(qv, -127.0f), 127.0f);
+    return static_cast<int8_t>(qv);
+}
+inline void quantize_q8_block(const float* xr, int8_t* cr, uint16_t* sc) {
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const float v = xr[j];
+        amax = sycl::fmax(amax, q8_isnan_bits(v) ? 0.0f : sycl::fabs(v));
+    }
+    const float d = kv_q8_clamp_scale(amax);
+    const float id = d > 0.0f ? 1.0f / d : 0.0f;
+    *sc = float_to_half(d);
+#pragma unroll
+    for (int j = 0; j < 32; ++j) cr[j] = kv_q8_quant_rint(xr[j], id);
+}
+}  // namespace
+
+void store_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, void* stream, size_t rs) {
+    if ((n & 31) != 0 || (rs & 31) != 0) throw std::invalid_argument("store_q8: n or rs is not a multiple of 32");
+    const int nb = n >> 5;
+    const size_t all = (size_t) nb * rows;
+    if (!all) return;
+    const size_t stride = rs ? rs : (size_t) n;
+    int8_t* dst_c = codes + (size_t) pos * stride;
+    uint16_t* dst_s = scales + (size_t) pos * (stride >> 5);
+    q(stream).parallel_for(sycl::range<1>(all), [=](sycl::id<1> id) {
+        const size_t gb = id[0];
+        const size_t row = gb / (size_t) nb;
+        const size_t blk = gb % (size_t) nb;
+        quantize_q8_block(x + row * (size_t) n + blk * 32,
+                          dst_c + row * stride + blk * 32,
+                          dst_s + row * (stride >> 5) + blk);
+    });
+}
+
+void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at, int rows, int ring,
+                 void* stream, size_t rs) {
+    if ((n & 31) != 0 || (rs & 31) != 0) throw std::invalid_argument("store_q8_at: n or rs is not a multiple of 32");
+    const int nb = n >> 5;
+    const size_t all = (size_t) nb * rows;
+    if (!all) return;
+    const size_t stride = rs ? rs : (size_t) n;
+    q(stream).parallel_for(sycl::range<1>(all), [=](sycl::id<1> id) {
+        const size_t gb = id[0];
+        const size_t trow = gb / (size_t) nb;
+        const size_t blk = gb % (size_t) nb;
+        const long long row = ring > 0 ? (*at + (long long) trow) % ring : *at + (long long) trow;
+        quantize_q8_block(x + trow * (size_t) n + blk * 32,
+                          codes + (size_t) row * stride + blk * 32,
+                          scales + (size_t) row * (stride >> 5) + blk);
+    });
+}
+
+void store_q8_rows(const float* x, const RowCaches& caches, int n, const long long* at, int rows, void* stream) {
+    if ((n & 31) != 0) throw std::invalid_argument("store_q8_rows: n is not a multiple of 32");
+    if (rows < 1 || rows > RowCaches::kMax) throw std::invalid_argument("store_q8_rows: 1 to 32 rows");
+    if ((caches.rs & 31) != 0) throw std::invalid_argument("store_q8_rows: rs is not a multiple of 32");
+    const int nb = n >> 5;
+    const size_t all = (size_t) nb * rows;
+    const RowCaches rc = caches;
+    const size_t stride = rc.rs ? rc.rs : (size_t) n;
+    q(stream).parallel_for(sycl::range<1>(all), [=](sycl::id<1> id) {
+        const size_t gb = id[0];
+        const int trow = (int) (gb / (size_t) nb);
+        const size_t blk = gb % (size_t) nb;
+        const long long row = at[2 * size_t(trow)];
+        int8_t* cr = pick(rc.codes, trow);
+        uint16_t* sr = pick(rc.scales, trow);
+        quantize_q8_block(x + (size_t) trow * (size_t) n + blk * 32,
+                          cr + (size_t) row * stride + blk * 32,
+                          sr + (size_t) row * (stride >> 5) + blk);
+    });
+}
+
 // ---- elementwise
 
 void swiglu_clamp(const float* gate, const float* up, float* out, int n, float limit, void* stream) {
@@ -1073,12 +1165,12 @@ inline void attend_keys(const float* qv, float* acc, float& m, float& l, long lo
     const float ninf = -std::numeric_limits<float>::infinity();
     auto kval = [&](size_t row, int k) {
         const int i = g * DIM + lane + k * WARP;
-        return kq8.codes ? float(kq8.codes[row * krs + i]) * half_to_float(kq8.scales[row * (krs / 32) + i / 32])
+        return kq8.codes ? float(kq8.codes[row * krs + i]) * half_to_float(kv_q8_finite_hbits(kq8.scales[row * (krs / 32) + i / 32]))
                          : half_to_float(kc[row * row_n + i]);
     };
     auto vval = [&](size_t row, int k) {
         const int i = g * DIM + lane + k * WARP;
-        return vq8.codes ? float(vq8.codes[row * vrs + i]) * half_to_float(vq8.scales[row * (vrs / 32) + i / 32])
+        return vq8.codes ? float(vq8.codes[row * vrs + i]) * half_to_float(kv_q8_finite_hbits(vq8.scales[row * (vrs / 32) + i / 32]))
                          : half_to_float(vc[row * row_n + i]);
     };
     if constexpr (PF) {   // an fp16 cache, long runs: a step's K and V rows loaded together
@@ -1424,9 +1516,738 @@ void attend_dec_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, l
     });
 }
 
-bool attend_dec_on() {   // read at each call: attend_test compares both paths in one process
+// STRATA_SYCL_ATTN_DEC=0/1 overrides (read at each call: attend_test compares both paths in one process).
+// Default on for all rows on Xe2+ (has_2d_block_io), and only for single-row decode on non-Xe2 (DG2), where
+// multi-row attend_dec_kernel spills registers.
+bool attend_dec_on(int rows) {
     const char* v = std::getenv("STRATA_SYCL_ATTN_DEC");
-    return !(v && v[0] == '0');
+    if (v && *v) return v[0] != '0';
+    static const bool has_2d = strata::poly::xe::has_2d_block_io(strata::gpu::sycl_queue(nullptr).get_device());
+    return has_2d || rows == 1;
+}
+
+// Flash-decoding kernel for dim == 64 with GQA group size divisible by HT (e.g. LFM2-8B-A1B: dim=64, per=4, n_kv=8).
+// Uses SIMD16 (16 lanes = 1 full 64-dim key, 4 elements/lane): coalesced 128 B loads (sycl::uint2) for FP16 and
+// 64 B loads (uint32_t) for Q8_0. Each sub-group handles HT query heads sharing one KV head with zero SLM staging
+// for K/V, pre-scaled q * (scale * log2e), branchless native::exp2 online softmax, and fixed run boundaries
+// (so a row gives the same bits alone or in a batch).
+constexpr int ATT_DEC64_SG = 8;        // sub-groups of 16 per work-group (128 threads)
+constexpr int ATT_DEC64_RUN = 128;     // keys per run (32 splits @ 4K, 64 splits @ 8K, 128 @ 16K)
+constexpr int ATT_DEC64_MAX_RUNS = 128;
+constexpr long long ATT_DEC64_FROM = 256;
+
+// Parallel-over-splits join for dim == 64: 16 sub-groups of 16 (4 elements/lane) reduce splits in parallel using
+// native::exp2, avoiding the serial single-WG bottleneck of attend_join<64> (134 us -> 17.8 us at 128 splits).
+void attend_join64_fast(float* out, int n_head, int rows, const float* sinks, float* ml_out, int splits,
+                        const float* part, void* stream) {
+    constexpr int DIM = 64, SG16 = 16, WG_SPLITS = 16;
+    constexpr float kLog2e = 1.4426950408889634f;
+    strata::sycl_dev::q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sm(sycl::range<1>(WG_SPLITS), h);
+        sycl::local_accessor<float, 1> sl(sycl::range<1>(WG_SPLITS), h);
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(WG_SPLITS * DIM), h);
+        h.parallel_for(grid(unsigned(n_head), unsigned(rows), 1, WG_SPLITS * SG16),
+                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+            const Cu c{it};
+            const int hd = c.bx(), t = c.by();
+            const int s = c.tx() / SG16, lane = c.tx() % SG16;
+            const size_t th = size_t(t) * n_head + hd;
+            const float* pr = part + th * splits * (DIM + 2);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            float m = ninf, l = 0.0f;
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            for (int r = s; r < splits; r += WG_SPLITS) {
+                const float lr = pr[r * (DIM + 2) + 1];
+                if (lr > 0.0f) {
+                    const float mr = pr[r * (DIM + 2)];
+                    const float mn = sycl::fmax(m, mr);
+                    const float f = sycl::native::exp2((m - mn) * kLog2e);
+                    const float w = sycl::native::exp2((mr - mn) * kLog2e);
+                    const float* pv = pr + r * (DIM + 2) + 2 + lane * 4;
+                    l = sycl::fma(l, f, lr * w);
+                    v0 = sycl::fma(pv[0], w, v0 * f);
+                    v1 = sycl::fma(pv[1], w, v1 * f);
+                    v2 = sycl::fma(pv[2], w, v2 * f);
+                    v3 = sycl::fma(pv[3], w, v3 * f);
+                    m = mn;
+                }
+            }
+            if (lane == 0) {
+                sm[s] = m;
+                sl[s] = l;
+            }
+            sv[s * DIM + lane * 4 + 0] = v0;
+            sv[s * DIM + lane * 4 + 1] = v1;
+            sv[s * DIM + lane * 4 + 2] = v2;
+            sv[s * DIM + lane * 4 + 3] = v3;
+            sync_block(it);
+            if (s == 0) {
+                float mx = ninf;
+                for (int k = 0; k < WG_SPLITS; ++k) mx = sycl::fmax(mx, sm[k]);
+                if (sinks) mx = sycl::fmax(mx, sinks[hd]);
+                float sum = 0.0f;
+                float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+                for (int k = 0; k < WG_SPLITS; ++k) {
+                    if (sl[k] > 0.0f) {
+                        const float w = sycl::native::exp2((sm[k] - mx) * kLog2e);
+                        sum += sl[k] * w;
+                        o0 = sycl::fma(sv[k * DIM + lane * 4 + 0], w, o0);
+                        o1 = sycl::fma(sv[k * DIM + lane * 4 + 1], w, o1);
+                        o2 = sycl::fma(sv[k * DIM + lane * 4 + 2], w, o2);
+                        o3 = sycl::fma(sv[k * DIM + lane * 4 + 3], w, o3);
+                    }
+                }
+                if (sinks) sum += sycl::native::exp2((sinks[hd] - mx) * kLog2e);
+                const float inv = 1.0f / sum;
+                float* dst = out + th * DIM + lane * 4;
+                dst[0] = o0 * inv;
+                dst[1] = o1 * inv;
+                dst[2] = o2 * inv;
+                dst[3] = o3 * inv;
+                if (ml_out && lane == 0) {
+                    ml_out[2 * th] = mx;
+                    ml_out[2 * th + 1] = sum;
+                }
+            }
+        });
+    });
+}
+
+template <int HT, bool Q8>
+void attend_dec64_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, long long pos, int first, int rows,
+                         int all, float* out, int n_head, int kv_heads, float scale, bool whole, const long long* at,
+                         Kvq8 kq8, Kvq8 vq8, const float* sinks, float* ml_out, int splits, long long span, float* part,
+                         void* stream) {
+    constexpr int DIM = 64;
+    constexpr int SG16 = 16;
+    constexpr float kLog2e = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    const float qscale = scale * kLog2e;
+    const size_t row_n = size_t(kv_heads) * DIM;
+    const size_t krs = kq8.rs ? kq8.rs : row_n, vrs = vq8.rs ? vq8.rs : row_n;
+    const int per = n_head / kv_heads;
+    const int chunks_per_kv = per / HT;
+    strata::sycl_dev::q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> lm(sycl::range<1>(HT * ATT_DEC64_SG * 2), h);
+        sycl::local_accessor<float, 1> lacc(sycl::range<1>(HT * ATT_DEC64_SG * DIM), h);
+        h.parallel_for(grid(unsigned(kv_heads * chunks_per_kv), unsigned(rows), unsigned(splits), ATT_DEC64_SG * SG16),
+                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+            const Cu c{it};
+            const auto sg = it.get_sub_group();
+            const int g_ht = c.bx(), t = c.by(), run = c.bz();
+            const int g = g_ht / chunks_per_kv;
+            const int hd0 = g * per + (g_ht % chunks_per_kv) * HT;
+            const int sgi = c.tx() / SG16, lane = c.tx() % SG16;
+            const long long base = (at ? *at : pos) + first;
+            const long long p = base + t;
+            const long long hi = whole ? base - first + all - 1 : p;
+            const long long r0 = (long long) run * span;
+            const long long r1 = sycl::min(hi, r0 + span - 1);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            float qv[HT][4], acc[HT][4], m[HT], l[HT];
+#pragma unroll
+            for (int hh = 0; hh < HT; ++hh) {
+                const float* qr = q + (size_t(t) * n_head + hd0 + hh) * DIM + lane * 4;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    qv[hh][j] = qr[j] * qscale;
+                    acc[hh][j] = 0.0f;
+                }
+                m[hh] = ninf;
+                l[hh] = 0.0f;
+            }
+            const size_t k_off_base = size_t(g) * DIM;
+            for (long long k = r0 + sgi; k <= r1; k += ATT_DEC64_SG) {
+                float kv[4], vv[4];
+                if constexpr (Q8) {
+                    const size_t row = size_t(k);
+                    const uint32_t kw = reinterpret_cast<const uint32_t*>(kq8.codes + row * krs + k_off_base)[lane];
+                    const uint32_t vw = reinterpret_cast<const uint32_t*>(vq8.codes + row * vrs + k_off_base)[lane];
+                    const int sb = g * 2 + (lane >> 3);
+                    const float ks = half_to_float(kv_q8_finite_hbits(kq8.scales[row * (krs >> 5) + sb]));
+                    const float vs = half_to_float(kv_q8_finite_hbits(vq8.scales[row * (vrs >> 5) + sb]));
+                    kv[0] = float(int8_t(kw & 0xffu)) * ks;
+                    kv[1] = float(int8_t((kw >> 8) & 0xffu)) * ks;
+                    kv[2] = float(int8_t((kw >> 16) & 0xffu)) * ks;
+                    kv[3] = float(int8_t((kw >> 24) & 0xffu)) * ks;
+                    vv[0] = float(int8_t(vw & 0xffu)) * vs;
+                    vv[1] = float(int8_t((vw >> 8) & 0xffu)) * vs;
+                    vv[2] = float(int8_t((vw >> 16) & 0xffu)) * vs;
+                    vv[3] = float(int8_t((vw >> 24) & 0xffu)) * vs;
+                } else {
+                    const size_t row_off = size_t(k) * row_n + k_off_base;
+                    const sycl::uint2 kw = reinterpret_cast<const sycl::uint2*>(kc + row_off)[lane];
+                    const sycl::uint2 vw = reinterpret_cast<const sycl::uint2*>(vc + row_off)[lane];
+                    kv[0] = half_to_float(uint16_t(kw.x() & 0xffffu));
+                    kv[1] = half_to_float(uint16_t(kw.x() >> 16));
+                    kv[2] = half_to_float(uint16_t(kw.y() & 0xffffu));
+                    kv[3] = half_to_float(uint16_t(kw.y() >> 16));
+                    vv[0] = half_to_float(uint16_t(vw.x() & 0xffffu));
+                    vv[1] = half_to_float(uint16_t(vw.x() >> 16));
+                    vv[2] = half_to_float(uint16_t(vw.y() & 0xffffu));
+                    vv[3] = half_to_float(uint16_t(vw.y() >> 16));
+                }
+#pragma unroll
+                for (int hh = 0; hh < HT; ++hh) {
+                    float sd = sycl::fma(qv[hh][0], kv[0],
+                                         sycl::fma(qv[hh][1], kv[1],
+                                                   sycl::fma(qv[hh][2], kv[2], qv[hh][3] * kv[3])));
+                    sd += sycl::permute_group_by_xor(sg, sd, 8);
+                    sd += sycl::permute_group_by_xor(sg, sd, 4);
+                    sd += sycl::permute_group_by_xor(sg, sd, 2);
+                    sd += sycl::permute_group_by_xor(sg, sd, 1);
+                    const float mn = sycl::fmax(m[hh], sd);
+                    const float f = sycl::native::exp2(m[hh] - mn);
+                    const float e = sycl::native::exp2(sd - mn);
+                    l[hh] = sycl::fma(l[hh], f, e);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[hh][j] = sycl::fma(e, vv[j], acc[hh][j] * f);
+                    m[hh] = mn;
+                }
+            }
+#pragma unroll
+            for (int hh = 0; hh < HT; ++hh) {
+                if (lane == 0) {
+                    lm[(hh * ATT_DEC64_SG + sgi) * 2] = m[hh];
+                    lm[(hh * ATT_DEC64_SG + sgi) * 2 + 1] = l[hh];
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) lacc[(hh * ATT_DEC64_SG + sgi) * DIM + lane * 4 + j] = acc[hh][j];
+            }
+            sync_block(it);
+            const bool last = splits == 1;
+            for (int hh = sgi; hh < HT; hh += ATT_DEC64_SG) {
+                const int hd = hd0 + hh;
+                float mx = ninf;
+                for (int s = 0; s < ATT_DEC64_SG; ++s) mx = sycl::fmax(mx, lm[(hh * ATT_DEC64_SG + s) * 2]);
+                float sum = 0.0f;
+                float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int s = 0; s < ATT_DEC64_SG; ++s) {
+                    const float ls = lm[(hh * ATT_DEC64_SG + s) * 2 + 1];
+                    if (ls > 0.0f) {
+                        const float w = sycl::native::exp2(lm[(hh * ATT_DEC64_SG + s) * 2] - mx);
+                        sum += ls * w;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            v[j] = sycl::fma(lacc[(hh * ATT_DEC64_SG + s) * DIM + lane * 4 + j], w, v[j]);
+                    }
+                }
+                const float mx_e = mx * kLn2;
+                const size_t th = size_t(t) * n_head + hd;
+                float jm = mx_e;
+                if (last && sinks) jm = sycl::fmax(jm, sinks[hd]);
+                const float f = last && sum > 0.0f ? sycl::native::exp2((mx_e - jm) * kLog2e) : 1.0f;
+                float js = last ? (sum > 0.0f ? sum * f : 0.0f) : sum;
+                if (last && sinks) js += sycl::native::exp2((sinks[hd] - jm) * kLog2e);
+                float* dst = last ? out + th * DIM : part + (th * splits + run) * (DIM + 2) + 2;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    dst[lane * 4 + j] = last ? (sum > 0.0f ? v[j] * f : 0.0f) / js : v[j];
+                if (lane == 0) {
+                    if (!last) {
+                        dst[-2] = mx_e;
+                        dst[-1] = sum;
+                    } else if (ml_out) {
+                        ml_out[2 * th] = jm;
+                        ml_out[2 * th + 1] = js;
+                    }
+                }
+            }
+        });
+    });
+    if (splits == 1) return;
+    attend_join64_fast(out, n_head, rows, sinks, ml_out, splits, part, stream);
+}
+
+bool attend_dec64_on() {
+    const char* v = std::getenv("STRATA_SYCL_ATTN_DEC");
+    if (v && *v) return v[0] != '0';
+    return true;
+}
+
+// Flash-decoding kernel for dim == 128 with GQA group size divisible by HT (e.g. Flint: dim=128, n_head=32, kv=4,
+// per=8, window=513/0, sinks!=null). Uses SIMD32 (32 lanes = 1 full 128-dim key, 4 elements/lane): coalesced 256 B
+// loads (sycl::uint2) for FP16 and 128 B loads (uint32_t) for Q8_0. Supports sliding window, ring buffers (without
+// inner-loop modulo), and learned per-head sinks.
+constexpr int ATT_DEC128_SG = 8;        // sub-groups of 32 per work-group (256 threads)
+constexpr int ATT_DEC128_RUN = 128;     // keys per run (32 splits @ 4K, 64 @ 8K, 5 @ win=513)
+constexpr int ATT_DEC128_MAX_RUNS = 128;
+constexpr long long ATT_DEC128_FROM = 256;
+
+void attend_join128_fast(float* out, int n_head, int rows, const float* sinks, float* ml_out, int splits,
+                         const float* part, void* stream) {
+    constexpr int DIM = 128, SG32 = 32, WG_SPLITS = 16;
+    constexpr float kLog2e = 1.4426950408889634f;
+    strata::sycl_dev::q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sm(sycl::range<1>(WG_SPLITS), h);
+        sycl::local_accessor<float, 1> sl(sycl::range<1>(WG_SPLITS), h);
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(WG_SPLITS * DIM), h);
+        h.parallel_for(grid(unsigned(n_head), unsigned(rows), 1, WG_SPLITS * SG32),
+                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+            const Cu c{it};
+            const int hd = c.bx(), t = c.by();
+            const int s = c.tx() / SG32, lane = c.tx() % SG32;
+            const size_t th = size_t(t) * n_head + hd;
+            const float* pr = part + th * splits * (DIM + 2);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            float m = ninf, l = 0.0f;
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            for (int r = s; r < splits; r += WG_SPLITS) {
+                const float lr = pr[r * (DIM + 2) + 1];
+                if (lr > 0.0f) {
+                    const float mr = pr[r * (DIM + 2)];
+                    const float mn = sycl::fmax(m, mr);
+                    const float f = sycl::native::exp2((m - mn) * kLog2e);
+                    const float w = sycl::native::exp2((mr - mn) * kLog2e);
+                    const float* pv = pr + r * (DIM + 2) + 2 + lane * 4;
+                    l = sycl::fma(l, f, lr * w);
+                    v0 = sycl::fma(pv[0], w, v0 * f);
+                    v1 = sycl::fma(pv[1], w, v1 * f);
+                    v2 = sycl::fma(pv[2], w, v2 * f);
+                    v3 = sycl::fma(pv[3], w, v3 * f);
+                    m = mn;
+                }
+            }
+            if (lane == 0) {
+                sm[s] = m;
+                sl[s] = l;
+            }
+            sv[s * DIM + lane * 4 + 0] = v0;
+            sv[s * DIM + lane * 4 + 1] = v1;
+            sv[s * DIM + lane * 4 + 2] = v2;
+            sv[s * DIM + lane * 4 + 3] = v3;
+            sync_block(it);
+            if (s == 0) {
+                float mx = ninf;
+                for (int k = 0; k < WG_SPLITS; ++k) mx = sycl::fmax(mx, sm[k]);
+                if (sinks) mx = sycl::fmax(mx, sinks[hd]);
+                float sum = 0.0f;
+                float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+                for (int k = 0; k < WG_SPLITS; ++k) {
+                    if (sl[k] > 0.0f) {
+                        const float w = sycl::native::exp2((sm[k] - mx) * kLog2e);
+                        sum += sl[k] * w;
+                        o0 = sycl::fma(sv[k * DIM + lane * 4 + 0], w, o0);
+                        o1 = sycl::fma(sv[k * DIM + lane * 4 + 1], w, o1);
+                        o2 = sycl::fma(sv[k * DIM + lane * 4 + 2], w, o2);
+                        o3 = sycl::fma(sv[k * DIM + lane * 4 + 3], w, o3);
+                    }
+                }
+                if (sinks) sum += sycl::native::exp2((sinks[hd] - mx) * kLog2e);
+                const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+                float* dst = out + th * DIM + lane * 4;
+                dst[0] = o0 * inv;
+                dst[1] = o1 * inv;
+                dst[2] = o2 * inv;
+                dst[3] = o3 * inv;
+                if (ml_out && lane == 0) {
+                    ml_out[2 * th] = mx;
+                    ml_out[2 * th + 1] = sum;
+                }
+            }
+        });
+    });
+}
+
+template <int HT, bool Q8>
+void attend_dec128_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, long long pos, int first, int rows,
+                          int all, float* out, int n_head, int kv_heads, float scale, int window, int ring,
+                          bool whole, const long long* at, Kvq8 kq8, Kvq8 vq8, const float* sinks, float* ml_out,
+                          int splits, long long span, long long first_run, float* part, void* stream) {
+    constexpr int DIM = 128;
+    constexpr int SG32 = 32;
+    constexpr float kLog2e = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    const float qscale = scale * kLog2e;
+    const size_t row_n = size_t(kv_heads) * DIM;
+    const size_t krs = kq8.rs ? kq8.rs : row_n, vrs = vq8.rs ? vq8.rs : row_n;
+    const int per = n_head / kv_heads;
+    const int chunks_per_kv = per / HT;
+    strata::sycl_dev::q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> lm(sycl::range<1>(HT * ATT_DEC128_SG * 2), h);
+        sycl::local_accessor<float, 1> lacc(sycl::range<1>(HT * ATT_DEC128_SG * DIM), h);
+        h.parallel_for(grid(unsigned(kv_heads * chunks_per_kv), unsigned(rows), unsigned(splits), ATT_DEC128_SG * SG32),
+                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+            const Cu c{it};
+            const auto sg = it.get_sub_group();
+            const int g_ht = c.bx(), t = c.by(), run = c.bz();
+            const int g = g_ht / chunks_per_kv;
+            const int hd0 = g * per + (g_ht % chunks_per_kv) * HT;
+            const int sgi = c.tx() / SG32, lane = c.tx() % SG32;
+            const long long base = (at ? *at : pos) + first;
+            const long long p = base + t;
+            const long long hi = whole ? base - first + all - 1 : p;
+            const long long lo = (window > 0 && p >= window) ? p - window + 1 : 0;
+            const long long base_lo = (window > 0 && base >= window) ? base - window + 1 : 0;
+            const long long fr = (at && window > 0) ? (base_lo / span) : first_run;
+            const long long r0 = (fr + run) * span;
+            const long long r0_eff = sycl::max(r0, lo);
+            const long long r1_eff = sycl::min(hi, r0 + span - 1);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            float qv[HT][4], acc[HT][4], m[HT], l[HT];
+#pragma unroll
+            for (int hh = 0; hh < HT; ++hh) {
+                const float* qr = q + (size_t(t) * n_head + hd0 + hh) * DIM + lane * 4;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    qv[hh][j] = qr[j] * qscale;
+                    acc[hh][j] = 0.0f;
+                }
+                m[hh] = ninf;
+                l[hh] = 0.0f;
+            }
+            const size_t k_off_base = size_t(g) * DIM;
+            const int sb = g * 4 + (lane >> 3);
+            long long rk = 0;
+            if (ring > 0 && r0_eff + sgi <= r1_eff) rk = (r0_eff + sgi) % ring;
+            for (long long k = r0_eff + sgi; k <= r1_eff; k += ATT_DEC128_SG) {
+                const size_t row = ring > 0 ? size_t(rk) : size_t(k);
+                float kv[4], vv[4];
+                if constexpr (Q8) {
+                    const uint32_t kw = reinterpret_cast<const uint32_t*>(kq8.codes + row * krs + k_off_base)[lane];
+                    const uint32_t vw = reinterpret_cast<const uint32_t*>(vq8.codes + row * vrs + k_off_base)[lane];
+                    const float ks = half_to_float(kv_q8_finite_hbits(kq8.scales[row * (krs >> 5) + sb]));
+                    const float vs = half_to_float(kv_q8_finite_hbits(vq8.scales[row * (vrs >> 5) + sb]));
+                    kv[0] = float(int8_t(kw & 0xffu)) * ks;
+                    kv[1] = float(int8_t((kw >> 8) & 0xffu)) * ks;
+                    kv[2] = float(int8_t((kw >> 16) & 0xffu)) * ks;
+                    kv[3] = float(int8_t((kw >> 24) & 0xffu)) * ks;
+                    vv[0] = float(int8_t(vw & 0xffu)) * vs;
+                    vv[1] = float(int8_t((vw >> 8) & 0xffu)) * vs;
+                    vv[2] = float(int8_t((vw >> 16) & 0xffu)) * vs;
+                    vv[3] = float(int8_t((vw >> 24) & 0xffu)) * vs;
+                } else {
+                    const size_t row_off = row * row_n + k_off_base;
+                    const sycl::uint2 kw = reinterpret_cast<const sycl::uint2*>(kc + row_off)[lane];
+                    const sycl::uint2 vw = reinterpret_cast<const sycl::uint2*>(vc + row_off)[lane];
+                    kv[0] = half_to_float(uint16_t(kw.x() & 0xffffu));
+                    kv[1] = half_to_float(uint16_t(kw.x() >> 16));
+                    kv[2] = half_to_float(uint16_t(kw.y() & 0xffffu));
+                    kv[3] = half_to_float(uint16_t(kw.y() >> 16));
+                    vv[0] = half_to_float(uint16_t(vw.x() & 0xffffu));
+                    vv[1] = half_to_float(uint16_t(vw.x() >> 16));
+                    vv[2] = half_to_float(uint16_t(vw.y() & 0xffffu));
+                    vv[3] = half_to_float(uint16_t(vw.y() >> 16));
+                }
+                if (ring > 0) {
+                    rk += ATT_DEC128_SG;
+                    while (rk >= ring) rk -= ring;
+                }
+#pragma unroll
+                for (int hh = 0; hh < HT; ++hh) {
+                    float sd = sycl::fma(qv[hh][0], kv[0],
+                                         sycl::fma(qv[hh][1], kv[1],
+                                                   sycl::fma(qv[hh][2], kv[2], qv[hh][3] * kv[3])));
+                    sd += sycl::permute_group_by_xor(sg, sd, 16);
+                    sd += sycl::permute_group_by_xor(sg, sd, 8);
+                    sd += sycl::permute_group_by_xor(sg, sd, 4);
+                    sd += sycl::permute_group_by_xor(sg, sd, 2);
+                    sd += sycl::permute_group_by_xor(sg, sd, 1);
+                    const float mn = sycl::fmax(m[hh], sd);
+                    const float f = sycl::native::exp2(m[hh] - mn);
+                    const float e = sycl::native::exp2(sd - mn);
+                    l[hh] = sycl::fma(l[hh], f, e);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[hh][j] = sycl::fma(e, vv[j], acc[hh][j] * f);
+                    m[hh] = mn;
+                }
+            }
+#pragma unroll
+            for (int hh = 0; hh < HT; ++hh) {
+                if (lane == 0) {
+                    lm[(hh * ATT_DEC128_SG + sgi) * 2] = m[hh];
+                    lm[(hh * ATT_DEC128_SG + sgi) * 2 + 1] = l[hh];
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) lacc[(hh * ATT_DEC128_SG + sgi) * DIM + lane * 4 + j] = acc[hh][j];
+            }
+            sync_block(it);
+            const bool last = splits == 1;
+            for (int hh = sgi; hh < HT; hh += ATT_DEC128_SG) {
+                const int hd = hd0 + hh;
+                float mx = ninf;
+                for (int s = 0; s < ATT_DEC128_SG; ++s) mx = sycl::fmax(mx, lm[(hh * ATT_DEC128_SG + s) * 2]);
+                float sum = 0.0f;
+                float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int s = 0; s < ATT_DEC128_SG; ++s) {
+                    const float ls = lm[(hh * ATT_DEC128_SG + s) * 2 + 1];
+                    if (ls > 0.0f) {
+                        const float w = sycl::native::exp2(lm[(hh * ATT_DEC128_SG + s) * 2] - mx);
+                        sum += ls * w;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            v[j] = sycl::fma(lacc[(hh * ATT_DEC128_SG + s) * DIM + lane * 4 + j], w, v[j]);
+                    }
+                }
+                const float mx_e = mx * kLn2;
+                const size_t th = size_t(t) * n_head + hd;
+                float jm = mx_e;
+                if (last && sinks) jm = sycl::fmax(jm, sinks[hd]);
+                const float f = last && sum > 0.0f ? sycl::native::exp2((mx_e - jm) * kLog2e) : 1.0f;
+                float js = last ? (sum > 0.0f ? sum * f : 0.0f) : sum;
+                if (last && sinks) js += sycl::native::exp2((sinks[hd] - jm) * kLog2e);
+                float* dst = last ? out + th * DIM : part + (th * splits + run) * (DIM + 2) + 2;
+                const float inv = last && js > 0.0f ? 1.0f / js : 1.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    dst[lane * 4 + j] = last ? (sum > 0.0f ? v[j] * f : 0.0f) * inv : v[j];
+                if (lane == 0) {
+                    if (!last) {
+                        dst[-2] = mx_e;
+                        dst[-1] = sum;
+                    } else if (ml_out) {
+                        ml_out[2 * th] = jm;
+                        ml_out[2 * th + 1] = js;
+                    }
+                }
+            }
+        });
+    });
+    if (splits == 1) return;
+    attend_join128_fast(out, n_head, rows, sinks, ml_out, splits, part, stream);
+}
+
+// Flash-decoding kernel for dim == 256 on DG2 (non-Xe2) with GQA group size divisible by HT (e.g. qwen35moe /
+// MiniCPM-V 4.7: dim=256, n_head=16, kv=2, per=8). Uses SIMD32 (32 lanes = 1 full 256-dim key, 8 elements/lane):
+// coalesced 512 B loads (sycl::uint4) for FP16 and 256 B loads (sycl::uint2) for Q8_0 (all 8 elements share one
+// 32-value Q8_0 scale). Supports sliding window, ring buffers (without inner-loop modulo), and learned per-head sinks.
+constexpr int ATT_DEC256_SG = 8;        // sub-groups of 32 per work-group (256 threads)
+constexpr int ATT_DEC256_RUN = 128;     // keys per run (32 splits @ 4K, 64 @ 8K: keeps all 28 Xe-cores saturated)
+constexpr int ATT_DEC256_MAX_RUNS = 128;
+constexpr long long ATT_DEC256_FROM = 256;
+
+void attend_join256_fast(float* out, int n_head, int rows, const float* sinks, float* ml_out, int splits,
+                         const float* part, void* stream) {
+    constexpr int DIM = 256, SG32 = 32, WG_SPLITS = 16;
+    constexpr float kLog2e = 1.4426950408889634f;
+    strata::sycl_dev::q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sm(sycl::range<1>(WG_SPLITS), h);
+        sycl::local_accessor<float, 1> sl(sycl::range<1>(WG_SPLITS), h);
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(WG_SPLITS * DIM), h);
+        h.parallel_for(grid(unsigned(n_head), unsigned(rows), 1, WG_SPLITS * SG32),
+                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+            const Cu c{it};
+            const int hd = c.bx(), t = c.by();
+            const int s = c.tx() / SG32, lane = c.tx() % SG32;
+            const size_t th = size_t(t) * n_head + hd;
+            const float* pr = part + th * splits * (DIM + 2);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            float m = ninf, l = 0.0f;
+            float v[8] = {};
+            for (int r = s; r < splits; r += WG_SPLITS) {
+                const float lr = pr[r * (DIM + 2) + 1];
+                if (lr > 0.0f) {
+                    const float mr = pr[r * (DIM + 2)];
+                    const float mn = sycl::fmax(m, mr);
+                    const float f = sycl::native::exp2((m - mn) * kLog2e);
+                    const float w = sycl::native::exp2((mr - mn) * kLog2e);
+                    const float* pv = pr + r * (DIM + 2) + 2 + lane * 8;
+                    l = sycl::fma(l, f, lr * w);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) v[j] = sycl::fma(pv[j], w, v[j] * f);
+                    m = mn;
+                }
+            }
+            if (lane == 0) {
+                sm[s] = m;
+                sl[s] = l;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sv[s * DIM + lane * 8 + j] = v[j];
+            sync_block(it);
+            if (s == 0) {
+                float mx = ninf;
+                for (int k = 0; k < WG_SPLITS; ++k) mx = sycl::fmax(mx, sm[k]);
+                if (sinks) mx = sycl::fmax(mx, sinks[hd]);
+                float sum = 0.0f;
+                float o[8] = {};
+                for (int k = 0; k < WG_SPLITS; ++k) {
+                    if (sl[k] > 0.0f) {
+                        const float w = sycl::native::exp2((sm[k] - mx) * kLog2e);
+                        sum += sl[k] * w;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) o[j] = sycl::fma(sv[k * DIM + lane * 8 + j], w, o[j]);
+                    }
+                }
+                if (sinks) sum += sycl::native::exp2((sinks[hd] - mx) * kLog2e);
+                const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+                float* dst = out + th * DIM + lane * 8;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) dst[j] = o[j] * inv;
+                if (ml_out && lane == 0) {
+                    ml_out[2 * th] = mx;
+                    ml_out[2 * th + 1] = sum;
+                }
+            }
+        });
+    });
+}
+
+template <int HT, bool Q8>
+void attend_dec256_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, long long pos, int first, int rows,
+                          int all, float* out, int n_head, int kv_heads, float scale, int window, int ring,
+                          bool whole, const long long* at, Kvq8 kq8, Kvq8 vq8, const float* sinks, float* ml_out,
+                          int splits, long long span, long long first_run, float* part, void* stream) {
+    constexpr int DIM = 256;
+    constexpr int SG32 = 32;
+    constexpr float kLog2e = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    const float qscale = scale * kLog2e;
+    const size_t row_n = size_t(kv_heads) * DIM;
+    const size_t krs = kq8.rs ? kq8.rs : row_n, vrs = vq8.rs ? vq8.rs : row_n;
+    const int per = n_head / kv_heads;
+    const int chunks_per_kv = per / HT;
+    strata::sycl_dev::q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> lm(sycl::range<1>(HT * ATT_DEC256_SG * 2), h);
+        sycl::local_accessor<float, 1> lacc(sycl::range<1>(HT * ATT_DEC256_SG * DIM), h);
+        h.parallel_for(grid(unsigned(kv_heads * chunks_per_kv), unsigned(rows), unsigned(splits), ATT_DEC256_SG * SG32),
+                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+            const Cu c{it};
+            const auto sg = it.get_sub_group();
+            const int g_ht = c.bx(), t = c.by(), run = c.bz();
+            const int g = g_ht / chunks_per_kv;
+            const int hd0 = g * per + (g_ht % chunks_per_kv) * HT;
+            const int sgi = c.tx() / SG32, lane = c.tx() % SG32;
+            const long long base = (at ? *at : pos) + first;
+            const long long p = base + t;
+            const long long hi = whole ? base - first + all - 1 : p;
+            const long long lo = (window > 0 && p >= window) ? p - window + 1 : 0;
+            const long long base_lo = (window > 0 && base >= window) ? base - window + 1 : 0;
+            const long long fr = (at && window > 0) ? (base_lo / span) : first_run;
+            const long long r0 = (fr + run) * span;
+            const long long r0_eff = sycl::max(r0, lo);
+            const long long r1_eff = sycl::min(hi, r0 + span - 1);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            float qv[HT][8], acc[HT][8], m[HT], l[HT];
+#pragma unroll
+            for (int hh = 0; hh < HT; ++hh) {
+                const float* qr = q + (size_t(t) * n_head + hd0 + hh) * DIM + lane * 8;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    qv[hh][j] = qr[j] * qscale;
+                    acc[hh][j] = 0.0f;
+                }
+                m[hh] = ninf;
+                l[hh] = 0.0f;
+            }
+            const size_t k_off_base = size_t(g) * DIM;
+            const int sb = g * 8 + (lane >> 2);
+            long long rk = 0;
+            if (ring > 0 && r0_eff + sgi <= r1_eff) rk = (r0_eff + sgi) % ring;
+            for (long long k = r0_eff + sgi; k <= r1_eff; k += ATT_DEC256_SG) {
+                const size_t row = ring > 0 ? size_t(rk) : size_t(k);
+                float kv[8], vv[8];
+                float ks = 1.0f, vs = 1.0f;
+                if constexpr (Q8) {
+                    const sycl::uint2 kw = reinterpret_cast<const sycl::uint2*>(kq8.codes + row * krs + k_off_base)[lane];
+                    const sycl::uint2 vw = reinterpret_cast<const sycl::uint2*>(vq8.codes + row * vrs + k_off_base)[lane];
+                    ks = half_to_float(kv_q8_finite_hbits(kq8.scales[row * (krs >> 5) + sb]));
+                    vs = half_to_float(kv_q8_finite_hbits(vq8.scales[row * (vrs >> 5) + sb]));
+                    const uint32_t k0 = kw.x(), k1 = kw.y(), v0 = vw.x(), v1 = vw.y();
+                    kv[0] = float(int8_t(k0 & 0xffu));        kv[1] = float(int8_t((k0 >> 8) & 0xffu));
+                    kv[2] = float(int8_t((k0 >> 16) & 0xffu)); kv[3] = float(int8_t((k0 >> 24) & 0xffu));
+                    kv[4] = float(int8_t(k1 & 0xffu));        kv[5] = float(int8_t((k1 >> 8) & 0xffu));
+                    kv[6] = float(int8_t((k1 >> 16) & 0xffu)); kv[7] = float(int8_t((k1 >> 24) & 0xffu));
+                    vv[0] = float(int8_t(v0 & 0xffu));        vv[1] = float(int8_t((v0 >> 8) & 0xffu));
+                    vv[2] = float(int8_t((v0 >> 16) & 0xffu)); vv[3] = float(int8_t((v0 >> 24) & 0xffu));
+                    vv[4] = float(int8_t(v1 & 0xffu));        vv[5] = float(int8_t((v1 >> 8) & 0xffu));
+                    vv[6] = float(int8_t((v1 >> 16) & 0xffu)); vv[7] = float(int8_t((v1 >> 24) & 0xffu));
+                } else {
+                    const size_t row_off = row * row_n + k_off_base;
+                    const sycl::uint4 kw = reinterpret_cast<const sycl::uint4*>(kc + row_off)[lane];
+                    const sycl::uint4 vw = reinterpret_cast<const sycl::uint4*>(vc + row_off)[lane];
+                    kv[0] = half_to_float(uint16_t(kw.x() & 0xffffu)); kv[1] = half_to_float(uint16_t(kw.x() >> 16));
+                    kv[2] = half_to_float(uint16_t(kw.y() & 0xffffu)); kv[3] = half_to_float(uint16_t(kw.y() >> 16));
+                    kv[4] = half_to_float(uint16_t(kw.z() & 0xffffu)); kv[5] = half_to_float(uint16_t(kw.z() >> 16));
+                    kv[6] = half_to_float(uint16_t(kw.w() & 0xffffu)); kv[7] = half_to_float(uint16_t(kw.w() >> 16));
+                    vv[0] = half_to_float(uint16_t(vw.x() & 0xffffu)); vv[1] = half_to_float(uint16_t(vw.x() >> 16));
+                    vv[2] = half_to_float(uint16_t(vw.y() & 0xffffu)); vv[3] = half_to_float(uint16_t(vw.y() >> 16));
+                    vv[4] = half_to_float(uint16_t(vw.z() & 0xffffu)); vv[5] = half_to_float(uint16_t(vw.z() >> 16));
+                    vv[6] = half_to_float(uint16_t(vw.w() & 0xffffu)); vv[7] = half_to_float(uint16_t(vw.w() >> 16));
+                }
+                if (ring > 0) {
+                    rk += ATT_DEC256_SG;
+                    while (rk >= ring) rk -= ring;
+                }
+#pragma unroll
+                for (int hh = 0; hh < HT; ++hh) {
+                    float sd = sycl::fma(qv[hh][0], kv[0],
+                                         sycl::fma(qv[hh][1], kv[1],
+                                                   sycl::fma(qv[hh][2], kv[2],
+                                                             sycl::fma(qv[hh][3], kv[3],
+                                                                       sycl::fma(qv[hh][4], kv[4],
+                                                                                 sycl::fma(qv[hh][5], kv[5],
+                                                                                           sycl::fma(qv[hh][6], kv[6],
+                                                                                                     qv[hh][7] * kv[7])))))));
+                    if constexpr (Q8) sd *= ks;
+                    sd += sycl::permute_group_by_xor(sg, sd, 16);
+                    sd += sycl::permute_group_by_xor(sg, sd, 8);
+                    sd += sycl::permute_group_by_xor(sg, sd, 4);
+                    sd += sycl::permute_group_by_xor(sg, sd, 2);
+                    sd += sycl::permute_group_by_xor(sg, sd, 1);
+                    const float mn = sycl::fmax(m[hh], sd);
+                    const float f = sycl::native::exp2(m[hh] - mn);
+                    const float e = sycl::native::exp2(sd - mn);
+                    l[hh] = sycl::fma(l[hh], f, e);
+                    const float ev = Q8 ? e * vs : e;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[hh][j] = sycl::fma(ev, vv[j], acc[hh][j] * f);
+                    m[hh] = mn;
+                }
+            }
+#pragma unroll
+            for (int hh = 0; hh < HT; ++hh) {
+                if (lane == 0) {
+                    lm[(hh * ATT_DEC256_SG + sgi) * 2] = m[hh];
+                    lm[(hh * ATT_DEC256_SG + sgi) * 2 + 1] = l[hh];
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) lacc[(hh * ATT_DEC256_SG + sgi) * DIM + lane * 8 + j] = acc[hh][j];
+            }
+            sync_block(it);
+            const bool last = splits == 1;
+            for (int hh = sgi; hh < HT; hh += ATT_DEC256_SG) {
+                const int hd = hd0 + hh;
+                float mx = ninf;
+                for (int s = 0; s < ATT_DEC256_SG; ++s) mx = sycl::fmax(mx, lm[(hh * ATT_DEC256_SG + s) * 2]);
+                float sum = 0.0f;
+                float v[8] = {};
+                for (int s = 0; s < ATT_DEC256_SG; ++s) {
+                    const float ls = lm[(hh * ATT_DEC256_SG + s) * 2 + 1];
+                    if (ls > 0.0f) {
+                        const float w = sycl::native::exp2(lm[(hh * ATT_DEC256_SG + s) * 2] - mx);
+                        sum += ls * w;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            v[j] = sycl::fma(lacc[(hh * ATT_DEC256_SG + s) * DIM + lane * 8 + j], w, v[j]);
+                    }
+                }
+                const float mx_e = mx * kLn2;
+                const size_t th = size_t(t) * n_head + hd;
+                float jm = mx_e;
+                if (last && sinks) jm = sycl::fmax(jm, sinks[hd]);
+                const float f = last && sum > 0.0f ? sycl::native::exp2((mx_e - jm) * kLog2e) : 1.0f;
+                float js = last ? (sum > 0.0f ? sum * f : 0.0f) : sum;
+                if (last && sinks) js += sycl::native::exp2((sinks[hd] - jm) * kLog2e);
+                float* dst = last ? out + th * DIM : part + (th * splits + run) * (DIM + 2) + 2;
+                const float inv = last && js > 0.0f ? 1.0f / js : 1.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    dst[lane * 8 + j] = last ? (sum > 0.0f ? v[j] * f : 0.0f) * inv : v[j];
+                if (lane == 0) {
+                    if (!last) {
+                        dst[-2] = mx_e;
+                        dst[-1] = sum;
+                    } else if (ml_out) {
+                        ml_out[2 * th] = jm;
+                        ml_out[2 * th + 1] = js;
+                    }
+                }
+            }
+        });
+    });
+    if (splits == 1) return;
+    attend_join256_fast(out, n_head, rows, sinks, ml_out, splits, part, stream);
 }
 
 }  // namespace
@@ -1453,15 +2274,72 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
         while ((keys + sp - 1) / sp > most) sp *= 2;
         return sp;
     };
+    // Fast DG2 SIMD32 flash-decode path for dim == 256 on Q8_0 caches (and FP16 windowed/ring/small-GQA caches
+    // that attend_dec_kernel does not handle) when per % 2 == 0 (e.g. qwen35moe / MiniCPM-V 4.7: dim=256, n_head=16,
+    // kv=2, per=8). Disjoint from attend_dec_kernel so rows alone and in batches stay bit-for-bit identical, and gated
+    // on !has_2d_block_io so Xe2 stays untouched.
+    int dec_from = rows;
+    bool dec256_done = false;
+    static const bool dec256_dg2 = !strata::poly::xe::has_2d_block_io(strata::gpu::sycl_queue(nullptr).get_device());
+    const bool dec256_case = (kq8.codes && vq8.codes) || window > 0 || ring > 0 || (n_head / kv_heads) < 8;
+    if (dec256_dg2 && dec256_case && attend_dec64_on() && dim == 256 && (n_head / kv_heads) % 2 == 0) {
+        const bool is_q8 = (kq8.codes && vq8.codes && kq8.scales && vq8.scales);
+        const bool is_f16 = (kcache && vcache && !kq8.codes && !vq8.codes);
+        const size_t row_n = size_t(kv_heads) * 256;
+        const size_t krs = kq8.rs ? kq8.rs : row_n, vrs = vq8.rs ? vq8.rs : row_n;
+        const bool aligned_ok = is_q8 ? (reinterpret_cast<uintptr_t>(kq8.codes) % 8 == 0 &&
+                                         reinterpret_cast<uintptr_t>(vq8.codes) % 8 == 0 &&
+                                         (krs & 7) == 0 && (vrs & 7) == 0)
+                                      : (is_f16 && reinterpret_cast<uintptr_t>(kcache) % 16 == 0 &&
+                                         reinterpret_cast<uintptr_t>(vcache) % 16 == 0 && (row_n & 7) == 0);
+        int dec256_from = rows;
+        if (aligned_ok) {
+            if (at || whole) dec256_from = keys >= ATT_DEC256_FROM ? 0 : rows;
+            else dec256_from = (int) std::clamp<long long>(ATT_DEC256_FROM - 1 - p, 0, rows);
+        }
+        if (dec256_from < rows) {
+            long long sp256 = span_of(ATT_DEC256_RUN, ATT_DEC256_MAX_RUNS);
+            const auto runs256 = [&](long long sp) -> int {
+                if (window <= 0) return (int) ((keys + sp - 1) / sp);
+                if (at) return (int) std::max<long long>(1, (window + rows - 1 + sp - 1) / sp + 1);
+                const long long lo0 = p + dec256_from >= window ? p + dec256_from - window + 1 : 0;
+                const long long most = (keys + sp - 1) / sp - lo0 / sp;
+                return (int) std::max<long long>(1, std::min<long long>(most, (window + rows - dec256_from - 1 + sp - 1) / sp + 1));
+            };
+            int n256 = runs256(sp256);
+            while (n256 > 1 && cap < size_t(n_head) * (dim + 2) * n256) n256 = runs256(sp256 *= 2);
+            const int piece = n256 > 1 ? (int) std::min<size_t>(rows - dec256_from, cap / (size_t(n_head) * (dim + 2) * n256)) : rows - dec256_from;
+            if (piece >= 1) {
+                for (int first = dec256_from, c = 0; first < rows; first += c) {
+                    c = std::min(piece, rows - first);
+                    const float* qp = q + size_t(first) * n_head * dim;
+                    float* op = out + size_t(first) * n_head * dim;
+                    float* mp = ml_out ? ml_out + 2 * size_t(first) * n_head : nullptr;
+                    const long long lo0 = (window > 0 && !at && p + first >= window) ? p + first - window + 1 : 0;
+                    const long long first_run = lo0 / sp256;
+                    if (is_q8)
+                        attend_dec256_kernel<2, true>(qp, kcache, vcache, p, first, c, rows, op, n_head, kv_heads, scale,
+                                                      window, ring, whole, at, kq8, vq8, sinks, mp, n256, sp256,
+                                                      first_run, score, stream);
+                    else
+                        attend_dec256_kernel<2, false>(qp, kcache, vcache, p, first, c, rows, op, n_head, kv_heads,
+                                                       scale, window, ring, whole, at, kq8, vq8, sinks, mp, n256,
+                                                       sp256, first_run, score, stream);
+                }
+                if (dec256_from == 0) return;
+                dec_from = dec256_from;
+                dec256_done = true;
+            }
+        }
+    }
     // rows dec_from and on take attend_dec_kernel(): a row of ATT_DEC_FROM keys or more, as it would alone (with a
     // recording, or a block that attends to the call's last row, by the call's keys)
-    int dec_from = rows;
-    if (attend_dec_on() && dim == 256 && !kq8.codes && !vq8.codes && window <= 0 && ring <= 0 && n_head / kv_heads >= 8 &&
+    if (!dec256_done && attend_dec_on(rows) && dim == 256 && !kq8.codes && !vq8.codes && window <= 0 && ring <= 0 && n_head / kv_heads >= 8 &&
         n_head / kv_heads <= 32) {
         if (at || whole) dec_from = keys >= ATT_DEC_FROM ? 0 : rows;
         else dec_from = (int) std::clamp<long long>(ATT_DEC_FROM - 1 - p, 0, rows);   // row t has p + t + 1 keys
     }
-    if (dec_from < rows) {
+    if (!dec256_done && dec_from < rows) {
         const long long span = span_of(ATT_DEC_RUN, ATT_DEC_MAX_RUNS);
         const int dsp = (int) ((keys + span - 1) / span);
         const int piece = (int) std::min<size_t>(4, cap / (size_t(n_head) * (dim + 2) * dsp));
@@ -1481,6 +2359,88 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
             if (dec_from == 0) return;
         } else {
             dec_from = rows;
+        }
+    }
+    // Fast SIMD16 flash-decode path for dim == 64 (both FP16 and Q8_0 caches) when per % 4 == 0 (e.g. LFM2-8B-A1B).
+    // Uses uniform fixed run boundaries across rows so every row matches itself alone bit for bit.
+    if (attend_dec64_on() && dim == 64 && window <= 0 && ring <= 0 && (n_head / kv_heads) % 4 == 0) {
+        const bool is_q8 = (kq8.codes && vq8.codes && kq8.scales && vq8.scales);
+        const bool is_f16 = (kcache && vcache && !kq8.codes && !vq8.codes);
+        const size_t row_n = size_t(kv_heads) * 64;
+        const size_t krs = kq8.rs ? kq8.rs : row_n, vrs = vq8.rs ? vq8.rs : row_n;
+        const bool aligned_ok = is_q8 ? (reinterpret_cast<uintptr_t>(kq8.codes) % 4 == 0 &&
+                                         reinterpret_cast<uintptr_t>(vq8.codes) % 4 == 0 &&
+                                         (krs & 3) == 0 && (vrs & 3) == 0)
+                                      : (is_f16 && reinterpret_cast<uintptr_t>(kcache) % 8 == 0 &&
+                                         reinterpret_cast<uintptr_t>(vcache) % 8 == 0);
+        if (aligned_ok && keys >= ATT_DEC64_FROM) {
+            long long sp64 = span_of(ATT_DEC64_RUN, ATT_DEC64_MAX_RUNS);
+            int n64 = (int) ((keys + sp64 - 1) / sp64);
+            while (n64 > 1 && cap < size_t(n_head) * (dim + 2) * n64) {
+                sp64 *= 2;
+                n64 = (int) ((keys + sp64 - 1) / sp64);
+            }
+            const int piece = n64 > 1 ? (int) std::min<size_t>(rows, cap / (size_t(n_head) * (dim + 2) * n64)) : rows;
+            if (piece >= 1) {
+                for (int first = 0, c = 0; first < rows; first += c) {
+                    c = std::min(piece, rows - first);
+                    const float* qp = q + size_t(first) * n_head * dim;
+                    float* op = out + size_t(first) * n_head * dim;
+                    float* mp = ml_out ? ml_out + 2 * size_t(first) * n_head : nullptr;
+                    if (is_q8)
+                        attend_dec64_kernel<4, true>(qp, kcache, vcache, p, first, c, rows, op, n_head, kv_heads, scale,
+                                                     whole, at, kq8, vq8, sinks, mp, n64, sp64, score, stream);
+                    else
+                        attend_dec64_kernel<4, false>(qp, kcache, vcache, p, first, c, rows, op, n_head, kv_heads, scale,
+                                                      whole, at, kq8, vq8, sinks, mp, n64, sp64, score, stream);
+                }
+                return;
+            }
+        }
+    }
+    // Fast SIMD32 flash-decode path for dim == 128 (both FP16 and Q8_0 caches, full or sliding-window/ring, sinks)
+    // when per % 4 == 0 (e.g. Flint: dim=128, n_head=32, kv=4, per=8). Uses fixed global-aligned run boundaries.
+    if (attend_dec64_on() && dim == 128 && (n_head / kv_heads) % 4 == 0) {
+        const bool is_q8 = (kq8.codes && vq8.codes && kq8.scales && vq8.scales);
+        const bool is_f16 = (kcache && vcache && !kq8.codes && !vq8.codes);
+        const size_t row_n = size_t(kv_heads) * 128;
+        const size_t krs = kq8.rs ? kq8.rs : row_n, vrs = vq8.rs ? vq8.rs : row_n;
+        const bool aligned_ok = is_q8 ? (reinterpret_cast<uintptr_t>(kq8.codes) % 4 == 0 &&
+                                         reinterpret_cast<uintptr_t>(vq8.codes) % 4 == 0 &&
+                                         (krs & 3) == 0 && (vrs & 3) == 0)
+                                      : (is_f16 && reinterpret_cast<uintptr_t>(kcache) % 8 == 0 &&
+                                         reinterpret_cast<uintptr_t>(vcache) % 8 == 0);
+        if (aligned_ok && keys >= ATT_DEC128_FROM) {
+            long long sp128 = span_of(ATT_DEC128_RUN, ATT_DEC128_MAX_RUNS);
+            const auto runs128 = [&](long long sp) -> int {
+                if (window <= 0) return (int) ((keys + sp - 1) / sp);
+                if (at) return (int) std::max<long long>(1, (window + rows - 1 + sp - 1) / sp + 1);
+                const long long lo0 = p >= window ? p - window + 1 : 0;
+                const long long most = (keys + sp - 1) / sp - lo0 / sp;
+                return (int) std::max<long long>(1, std::min<long long>(most, (window + rows - 1 + sp - 1) / sp + 1));
+            };
+            int n128 = runs128(sp128);
+            while (n128 > 1 && cap < size_t(n_head) * (dim + 2) * n128) n128 = runs128(sp128 *= 2);
+            const int piece = n128 > 1 ? (int) std::min<size_t>(rows, cap / (size_t(n_head) * (dim + 2) * n128)) : rows;
+            if (piece >= 1) {
+                for (int first = 0, c = 0; first < rows; first += c) {
+                    c = std::min(piece, rows - first);
+                    const float* qp = q + size_t(first) * n_head * dim;
+                    float* op = out + size_t(first) * n_head * dim;
+                    float* mp = ml_out ? ml_out + 2 * size_t(first) * n_head : nullptr;
+                    const long long lo0 = (window > 0 && !at && p + first >= window) ? p + first - window + 1 : 0;
+                    const long long first_run = lo0 / sp128;
+                    if (is_q8)
+                        attend_dec128_kernel<4, true>(qp, kcache, vcache, p, first, c, rows, op, n_head, kv_heads, scale,
+                                                      window, ring, whole, at, kq8, vq8, sinks, mp, n128, sp128,
+                                                      first_run, score, stream);
+                    else
+                        attend_dec128_kernel<4, false>(qp, kcache, vcache, p, first, c, rows, op, n_head, kv_heads,
+                                                       scale, window, ring, whole, at, kq8, vq8, sinks, mp, n128,
+                                                       sp128, first_run, score, stream);
+                }
+                return;
+            }
         }
     }
     // rows 0 .. dec_from - 1: the runs from the block of the first row's first key to the last key's
@@ -1962,16 +2922,61 @@ namespace strata::poly {
 bool attend_batch_mkl(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t pos, int rows, float* score,
                       size_t score_floats, float* work, float* out, int dim, int n_head, int kv_heads, float scale,
                       void* stream);   // blas.cpp
+bool attend_batch_f16_chunked_mkl(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t pos, int rows,
+                                  float* score, size_t score_floats, float* work, float* out, int dim, int n_head,
+                                  int kv_heads, float scale, int window, int ring, const float* sinks,
+                                  void* stream);   // blas.cpp
+bool attend_batch_q8_chunked_mkl(const float* q, Kvq8 kq8, Kvq8 vq8, uint16_t* kwork, uint16_t* vwork,
+                                 size_t work_halves, int64_t pos, int rows, float* score, size_t score_floats,
+                                 float* work, float* out, int dim, int n_head, int kv_heads, float scale,
+                                 int window, int ring, const float* sinks, void* stream);   // blas.cpp
+
+namespace {
+void dequant_kvq8_to_f16(Kvq8 src, uint16_t* dst, size_t n_rows, size_t row_n, void* stream) {
+    const size_t cs = src.rs ? src.rs : row_n;
+    const size_t ss = cs >> 5;
+    const size_t total = n_rows * row_n;
+    q(stream).parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+        const size_t i = id[0];
+        const size_t r = i / row_n;
+        const size_t c = i % row_n;
+        const float sc = half_to_float(kv_q8_finite_hbits(src.scales[r * ss + (c >> 5)]));
+        dst[i] = float_to_half(float(src.codes[r * cs + c]) * sc);
+    });
+}
+}  // namespace
 
 void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
                   float* score, size_t score_floats, float* work, float* out, int dim, int n_head, int kv_heads, float scale,
                   void* stream, int window, int ring, bool whole, Kvq8 kq8, Kvq8 vq8, uint16_t* kwork, uint16_t* vwork,
                   size_t work_halves, const float* sinks, float* ml_out, const AttnBias* bias) {
-    (void) blas, (void) work, (void) kwork, (void) vwork, (void) work_halves;
+    (void) blas;
     if (bias && bias->table) throw std::runtime_error("attend_batch: no learned position bias on SYCL yet");
-    if (kcache && vcache && !kq8.codes && !vq8.codes && !window && !ring && !whole && !sinks && !ml_out && !bias &&
-        attend_batch_mkl(q, kcache, vcache, pos, rows, score, score_floats, work, out, dim, n_head, kv_heads, scale, stream))
-        return;
+    if (!whole && !ml_out && !bias) {
+        if (kcache && vcache && !kq8.codes && !vq8.codes) {
+            if (!window && !ring && !sinks &&
+                attend_batch_mkl(q, kcache, vcache, pos, rows, score, score_floats, work, out, dim, n_head, kv_heads, scale, stream))
+                return;
+            if (q != out &&
+                attend_batch_f16_chunked_mkl(q, kcache, vcache, pos, rows, score, score_floats, work, out, dim, n_head,
+                                             kv_heads, scale, window, ring, sinks, stream))
+                return;
+        }
+        if (kq8.codes && vq8.codes && kwork && vwork && rows > 0) {
+            const size_t total_keys = size_t(pos) + size_t(rows);
+            const size_t row_n = size_t(kv_heads) * size_t(dim);
+            if (!window && !ring && !sinks && total_keys > 0 && total_keys * row_n <= work_halves) {
+                dequant_kvq8_to_f16(kq8, kwork, total_keys, row_n, stream);
+                dequant_kvq8_to_f16(vq8, vwork, total_keys, row_n, stream);
+                if (attend_batch_mkl(q, kwork, vwork, pos, rows, score, score_floats, work, out, dim, n_head, kv_heads, scale, stream))
+                    return;
+            }
+            if (total_keys > 0 && q != out &&
+                attend_batch_q8_chunked_mkl(q, kq8, vq8, kwork, vwork, work_halves, pos, rows, score, score_floats,
+                                            work, out, dim, n_head, kv_heads, scale, window, ring, sinks, stream))
+                return;
+        }
+    }
     attend(q, kcache, vcache, pos, rows, score, rows, out, dim, n_head, kv_heads, scale, stream, window, ring, whole,
            nullptr, 0, score_floats, kq8, vq8, sinks, 0, ml_out);
 }
