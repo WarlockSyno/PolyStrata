@@ -8,6 +8,7 @@
 #include "q4_split_view.hpp"
 
 #include "strata/poly/kernels.hpp"
+#include "sycl_dg2_fused.hpp"
 
 #include <algorithm>
 #include <cfloat>
@@ -2937,6 +2938,109 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
     else if (n_expert <= 4 * WARP) route_launch<4>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, r, stream);
     else if (n_expert <= 8 * WARP) route_launch<8>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, r, stream);
     else route_launch<16>(logits, n_expert, n_used, rows, gate, in_scale, bias, escale, norm, w_scale, ids, w, r, stream);
+}
+
+// DG2-only fused router F32 GEMV + sigmoid route_rows (32-expert MoE decode).
+// Launches n_expert work-groups of 64 threads (2 SG32s) so all 28 Xe cores read the 256 KB router
+// matrix in parallel; the last work-group (via self-resetting device atomic counter) runs the
+// top-n_used selection and normalization directly in a single SG32.
+bool sycl_dg2_gemv_f32_route_rows(const float* w, const float* x, float* logits_scratch, int32_t* cnt_buf,
+                                  int n_in, int n_expert, int n_used, int gate, float in_scale,
+                                  const float* bias, bool norm, float w_scale,
+                                  int32_t* ids, float* w_out, void* stream) {
+    if (!w || !x || !logits_scratch || !cnt_buf || !ids || !w_out) return false;
+    if (gate != 1 || n_expert < 1 || n_expert > WARP || n_used < 1 || n_used > n_expert) return false;
+    if (n_in <= 0 || (n_in & 3) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(w) & 15u) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0) return false;
+    const char* v = std::getenv("STRATA_SYCL_MMVQ_DG2");
+    if (v && *v && v[0] == '0') return false;
+    Q qq = q(stream);
+    if (strata::poly::xe::has_2d_block_io(qq.q.get_device())) return false;
+
+    constexpr int WGSG = 2;
+    constexpr int THR = WGSG * WARP;
+    const int n4 = n_in >> 2;
+    qq.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>(WGSG), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(n_expert) * THR, THR),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int e = int(it.get_group(0));
+            const int tid = int(it.get_local_id(0));
+            const int wid = tid >> 5, lane = tid & 31;
+            const sycl::float4* wr = reinterpret_cast<const sycl::float4*>(w + size_t(e) * n_in);
+            const sycl::float4* xr = reinterpret_cast<const sycl::float4*>(x);
+            float acc = 0.0f;
+            for (int i = tid; i < n4; i += THR) {
+                const sycl::float4 wv = wr[i], xv = xr[i];
+                acc = sycl::fma(wv.x(), xv.x(),
+                                sycl::fma(wv.y(), xv.y(),
+                                          sycl::fma(wv.z(), xv.z(),
+                                                    sycl::fma(wv.w(), xv.w(), acc))));
+            }
+            acc = warp_sum(acc);
+            if (lane == 0) smem[wid] = acc;
+            sycl::group_barrier(it.get_group());
+            bool is_last = false;
+            if (tid == 0) {
+                float tot = 0.0f;
+                for (int k = 0; k < WGSG; ++k) tot += smem[k];
+                logits_scratch[e] = tot;
+                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+                auto ac = sycl::atomic_ref<int32_t, sycl::memory_order::acq_rel, sycl::memory_scope::device,
+                                           sycl::access::address_space::global_space>(*cnt_buf);
+                if (ac.fetch_add(1) == n_expert - 1) {
+                    ac.store(0, sycl::memory_order::relaxed);
+                    is_last = true;
+                }
+            }
+            auto sg = it.get_sub_group();
+            is_last = sycl::group_broadcast(sg, is_last, 0);
+            if (wid == 0 && is_last) {
+                const float ninf = -std::numeric_limits<float>::infinity();
+                const float lg = lane < n_expert
+                    ? sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                       sycl::access::address_space::global_space>(logits_scratch[lane]).load() * in_scale
+                    : ninf;
+                float p = lane < n_expert ? 1.0f / (1.0f + sycl::exp(-lg)) : 0.0f;
+                float pick = lane < n_expert ? p + (bias ? bias[lane] : 0.0f) : ninf;
+                if (lane < n_expert && nan_or_ninf(pick)) {
+                    pick = -FLT_MAX;
+                    p = 0.0f;
+                }
+                float sum = 0.0f, mine = 0.0f;
+                int my_id = 0;
+                for (int j = 0; j < n_used; ++j) {
+                    float best = pick;
+                    int at = lane < n_expert ? lane : n_expert;
+#pragma unroll
+                    for (int o = WARP / 2; o > 0; o >>= 1) {
+                        const float b = sycl::permute_group_by_xor(sg, best, o);
+                        const int a = sycl::permute_group_by_xor(sg, at, o);
+                        if (b > best || (b == best && a < at)) { best = b; at = a; }
+                    }
+                    if (at >= n_expert) at = j < n_expert ? j : 0;
+                    float pw = sycl::select_from_group(sg, p, at);
+                    if (lane == at) pick = ninf;
+                    if ((sycl::bit_cast<uint32_t>(pw) & 0x7f800000u) == 0x7f800000u) pw = 0.0f;
+                    sum += pw;
+                    if (lane == j) { mine = pw; my_id = at; }
+                }
+                if (lane < n_used) {
+                    if (my_id < 0 || my_id >= n_expert) {
+                        ids[lane] = 0;
+                        w_out[lane] = 0.0f;
+                    } else {
+                        float val = mine;
+                        if (norm) val /= sycl::fmax(sum, 6.103515625e-5f);
+                        if (w_scale != 0.0f) val *= w_scale;
+                        ids[lane] = my_id;
+                        w_out[lane] = val;
+                    }
+                }
+            }
+        });
+    });
+    return true;
 }
 
 namespace {

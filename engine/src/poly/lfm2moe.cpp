@@ -5,6 +5,9 @@
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if defined(STRATA_GPU_SYCL)
+#include "sycl_dg2_fused.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -26,6 +29,15 @@ const Names kAlias[] = {
 };
 
 }  // namespace
+
+Lfm2Moe::~Lfm2Moe() {
+#if defined(STRATA_GPU_SYCL)
+    if (route_cnt_) {
+        cudaFree(route_cnt_);
+        route_cnt_ = nullptr;
+    }
+#endif
+}
 
 const Names* Lfm2Moe::tensor_alias(const char* name) const {
     for (const Names& n : kAlias)
@@ -155,6 +167,13 @@ void Lfm2Moe::alloc_caches() {
         }
     }
     chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), 1, (size_t) rows_);
+#if defined(STRATA_GPU_SYCL)
+    if (!route_cnt_) {
+        ck(cudaMalloc(&route_cnt_, sizeof(int32_t)), "route_cnt");
+        ck(cudaMemset(route_cnt_, 0, sizeof(int32_t)), "route_cnt");
+    }
+    fused_route_il_ = -1;
+#endif
 }
 
 // Per-token buffers hold rows_ tokens, row after row.
@@ -479,7 +498,18 @@ void Lfm2Moe::layer_head(Layer& L, int il, int n) {
         kernels::native_add_rms_norm_q8_1(r_, ao_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
                                           sum_threads(n_embd_), st_);
         dbg("ffn_in", il, xn_, n_embd_);
+#if defined(STRATA_GPU_SYCL)
+        if (n == 1 && whole_rec_ && !bell_ && all_cached() && !rows_of_ && !opt_.dump &&
+            L.gate_inp.type == kTypeF32 && n_expert_ <= 32 && n_used_ <= 32 && (n_embd_ & 3) == 0 &&
+            route_cnt_) {
+            fused_route_il_ = il;
+        } else {
+            fused_route_il_ = -1;
+            moe_router(L, n);
+        }
+#else
         moe_router(L, n);
+#endif
     }
 }
 
@@ -524,6 +554,16 @@ void Lfm2Moe::route(int il, const float* logits, int32_t, int* ids, float* w, fl
 
 bool Lfm2Moe::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
+#if defined(STRATA_GPU_SYCL)
+    if (fused_route_il_ == il && n == 1 && route_cnt_) {
+        fused_route_il_ = -1;
+        if (sycl_dg2_gemv_f32_route_rows(fp(layers_[(size_t) il].gate_inp), xn_, rl_, route_cnt_,
+                                         n_embd_, n_expert_, n_used_, 1, 1.f, fp(B.probs_b_dev),
+                                         w_norm_, w_scale_, ids, w, st_))
+            return true;
+        moe_router(layers_[(size_t) il], n);
+    }
+#endif
     route_rows_card(n, 1, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w);
     return true;
 }

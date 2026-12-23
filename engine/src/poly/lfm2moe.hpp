@@ -12,6 +12,7 @@ namespace strata::poly {
 
 class Lfm2Moe final : public Engine {
 public:
+    ~Lfm2Moe() override;
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
@@ -89,6 +90,10 @@ private:
     size_t score_n_ = 0;       ///< the floats of score_: room for attend()'s blocks of rows too
     float* q8w_ = nullptr;     ///< --kv q8_0: a prompt batch's K and V, dequantized to fp16 (kwork | vwork)
     size_t work_halves_ = 0;   ///< the halves of each of q8w_'s two halves
+#if defined(STRATA_GPU_SYCL)
+    int32_t* route_cnt_ = nullptr;   ///< single device int32 counter for fused DG2 router + route_rows
+    int fused_route_il_ = -1;
+#endif
 };
 
 }  // namespace strata::poly
