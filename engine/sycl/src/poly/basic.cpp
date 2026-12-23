@@ -1089,6 +1089,135 @@ inline bool gdn_chunk_on(const sycl::device& d) {
     return env_on && strata::poly::xe::has_2d_block_io(d);
 }
 
+// Local functor requesting 256 GRFs/thread with sub-groups of 32 (mirrors qwen4_gdn.cpp's Grf256Sg32).
+// On DG2 (Arc A750), gdn_state_reg_cols_dg2<4, 4> fits in 256 GRFs with zero register spills.
+template <class It, class F> struct GdnGrf256Sg32 {
+    F f;
+    void operator()(It it) const { f(it); }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        namespace ex = sycl::ext::oneapi::experimental;
+        return ex::properties{sycl::ext::intel::experimental::grf_size<256>, ex::sub_group_size<32>};
+    }
+};
+template <class It, class F> inline GdnGrf256Sg32<It, F> gdn_grf256_sg32(F f) { return {f}; }
+
+// gdn_step()'s recurrence without snapshots or double-buffered q/k prefetch: identical FMAs and warp_sum() order
+// (bit-for-bit identical), far lower GRF pressure on DG2 (GRF=128) where double-buffered update() spills to scratch.
+template <int PER>
+inline void gdn_state_reg_nosnap(const Cu& c, const float* qkv, const float* decay, const float* share, float* s,
+                                 float* out, int dim, int n_head, int k_heads, int rows) {
+    const int per_head = dim / (c.dx() / WARP);
+    const int h = c.bx() / per_head, hk = h % k_heads;
+    const int j = (c.bx() % per_head) * (c.dx() / WARP) + c.tx() / WARP;
+    const int lane = c.tx() & (WARP - 1);
+    if (j >= dim) return;
+    const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, rn = 2 * keys + d_inner;
+    float* col = s + (size_t(h) * dim + j) * dim;
+    float st[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) st[k] = col[lane + k * WARP];
+    const size_t q_off = size_t(hk) * dim + lane;
+    const size_t k_off = keys + q_off;
+    const size_t v_off = 2 * keys + size_t(h) * dim + j;
+    const size_t o_off = size_t(h) * dim + j;
+    for (int row = 0; row < rows; ++row) {
+        const float* x = qkv + size_t(row) * rn;
+        float ka[PER];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) ka[k] = x[k_off + k * WARP];
+        const float da = decay[size_t(row) * n_head + h];
+        const float sa = share[size_t(row) * n_head + h];
+        float sk = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) sk = sycl::fma(da * st[k], ka[k], sk);
+        sk = warp_sum(sk);
+        const float delta = (x[v_off] - sk) * sa;
+        float o = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const float nv = sycl::fma(da, st[k], ka[k] * delta);
+            st[k] = nv;
+            o = sycl::fma(nv, x[q_off + k * WARP], o);
+        }
+        o = warp_sum(o);
+        if (lane == 0) out[size_t(row) * d_inner + o_off] = o;
+    }
+#pragma unroll
+    for (int k = 0; k < PER; ++k) col[lane + k * WARP] = st[k];
+}
+
+// DG2 multi-column recurrence: no prefetch, k-major inner loops, q loaded in the second pass to keep live GRFs under
+// 256 so gdn_grf256_sg32 compiles with zero scratch spills on Arc A750.  Every column performs update()'s exact FMAs
+// and warp_sum()s in the same order (bit-for-bit identical).
+template <int PER, int COLS>
+inline void gdn_state_reg_cols_dg2(const Cu& c, const float* qkv, const float* decay, const float* share, float* s,
+                                   float* out, int dim, int n_head, int k_heads, int rows) {
+    const int sgs = c.dx() / WARP;
+    const int per_head = dim / (COLS * sgs);
+    const int h = c.bx() / per_head, hk = h % k_heads;
+    const int j0 = ((c.bx() % per_head) * sgs + c.tx() / WARP) * COLS;
+    const int lane = c.tx() & (WARP - 1);
+    const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, rn = 2 * keys + d_inner;
+    float st[COLS][PER];
+#pragma unroll
+    for (int i = 0; i < COLS; ++i) {
+        const float* col = s + (size_t(h) * dim + j0 + i) * dim;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) st[i][k] = col[lane + k * WARP];
+    }
+    const size_t q_off = size_t(hk) * dim + lane;
+    const size_t k_off = keys + q_off;
+    const size_t v_off = 2 * keys + size_t(h) * dim + j0;
+    const size_t o_off = size_t(h) * dim + j0 + lane;
+    for (int row = 0; row < rows; ++row) {
+        const float* x = qkv + size_t(row) * rn;
+        float ka[PER];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) ka[k] = x[k_off + k * WARP];
+        const float da = decay[size_t(row) * n_head + h];
+        const float sa = share[size_t(row) * n_head + h];
+        float sk[COLS];
+#pragma unroll
+        for (int i = 0; i < COLS; ++i) sk[i] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k)
+#pragma unroll
+            for (int i = 0; i < COLS; ++i) sk[i] = sycl::fma(da * st[i][k], ka[k], sk[i]);
+#pragma unroll
+        for (int i = 0; i < COLS; ++i) sk[i] = warp_sum(sk[i]);
+        float delta[COLS];
+#pragma unroll
+        for (int i = 0; i < COLS; ++i) delta[i] = (x[v_off + i] - sk[i]) * sa;
+        float o[COLS];
+#pragma unroll
+        for (int i = 0; i < COLS; ++i) o[i] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const float qv = x[q_off + k * WARP];
+#pragma unroll
+            for (int i = 0; i < COLS; ++i) {
+                const float nv = sycl::fma(da, st[i][k], ka[k] * delta[i]);
+                st[i][k] = nv;
+                o[i] = sycl::fma(nv, qv, o[i]);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < COLS; ++i) o[i] = warp_sum(o[i]);
+        if (lane < COLS) {
+            float v = o[0];
+#pragma unroll
+            for (int i = 1; i < COLS; ++i) v = lane == i ? o[i] : v;
+            out[size_t(row) * d_inner + o_off] = v;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < COLS; ++i) {
+        float* col = s + (size_t(h) * dim + j0 + i) * dim;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) col[lane + k * WARP] = st[i][k];
+    }
+}
+
 }  // namespace
 
 // basic.cpp's chunked scan for another family's gated delta net (qwen4_gdn.cpp's gdn_step_sigmoid(), opt-in there):
@@ -1193,9 +1322,34 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
             for (int k = 0; k < PER; ++k) col[lane + k * WARP] = st[k];
         });
     };
-    if (dim == GD && !snap && rows >= GC && gdn_chunk_on(q(stream).q.get_device()))
+    const sycl::device dev = q(stream).q.get_device();
+    const bool is_xe2 = strata::poly::xe::has_2d_block_io(dev);
+    if (dim == GD && !snap && rows >= GC && gdn_chunk_on(dev) && strata::poly::xe::has_xmx_tf32_n16(dev)) {
         gdn_chunked(qkv, decay, share, s, out, n_head, k_heads, rows, stream);
-    else switch (dim / WARP) {
+    } else if (!is_xe2 && !snap && dim == 128 && rows >= 32) {
+        // 1 sub-group (32 work-items) per work-group, 256 GRFs/thread: zero spills on DG2 (matches qwen4_gdn.cpp).
+        const int wgs = n_head * (dim / 4);
+        q(stream).parallel_for(grid(wgs, 1, 1, WARP), gdn_grf256_sg32<sycl::nd_item<3>>([=](sycl::nd_item<3> it) {
+            gdn_state_reg_cols_dg2<4, 4>(Cu{it}, qkv, decay, share, s, out, dim, n_head, k_heads, rows);
+        }));
+    } else if (!is_xe2 && !snap) {
+        auto update_nosnap = [&](auto per_c) {
+            constexpr int PER = decltype(per_c)::value;
+            q(stream).parallel_for(grid(blocks, 1, 1, threads), [=](sycl::nd_item<3> it) STRATA_SG32 {
+                gdn_state_reg_nosnap<PER>(Cu{it}, qkv, decay, share, s, out, dim, n_head, k_heads, rows);
+            });
+        };
+        switch (dim / WARP) {
+        case 1: update_nosnap(std::integral_constant<int, 1>{}); break;
+        case 2: update_nosnap(std::integral_constant<int, 2>{}); break;
+        case 3: update_nosnap(std::integral_constant<int, 3>{}); break;
+        case 4: update_nosnap(std::integral_constant<int, 4>{}); break;
+        case 5: update_nosnap(std::integral_constant<int, 5>{}); break;
+        case 6: update_nosnap(std::integral_constant<int, 6>{}); break;
+        case 7: update_nosnap(std::integral_constant<int, 7>{}); break;
+        default: update_nosnap(std::integral_constant<int, 8>{}); break;
+        }
+    } else switch (dim / WARP) {
     case 1: update(std::integral_constant<int, 1>{}); break;
     case 2: update(std::integral_constant<int, 2>{}); break;
     case 3: update(std::integral_constant<int, 3>{}); break;
