@@ -244,6 +244,135 @@ inline void state_reg_cols(const Cu& c, const float* qkv, const float* decay, co
     }
 }
 
+// Local functor requesting 256 GRFs/thread with sub-groups of 32 (mirrors dev.hpp's Grf256Sg16).
+// On DG2 (Arc A750), state_reg_cols_dg2<4, 4> fits in 256 GRFs with zero register spills.
+template <class It, class F> struct Grf256Sg32 {
+    F f;
+    void operator()(It it) const { f(it); }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        namespace ex = sycl::ext::oneapi::experimental;
+        return ex::properties{sycl::ext::intel::experimental::grf_size<256>, ex::sub_group_size<32>};
+    }
+};
+template <class It, class F> inline Grf256Sg32<It, F> grf256_sg32(F f) { return {f}; }
+
+// state_reg() without snapshots or double-buffered q/k prefetch: identical FMAs and warp_sum() order (same bits),
+// far lower GRF pressure on DG2 (GRF=128) where double-buffered state_reg() spills 1568-2176 B to scratch memory.
+template <int PER>
+inline void state_reg_nosnap(const Cu& c, const float* qkv, const float* decay, const float* share, float* s, float* out,
+                             int dim, int n_head, int k_heads, int rows) {
+    const int per_head = dim / (c.dx() / WARP);
+    const int h = c.bx() / per_head, hk = h % k_heads;
+    const int j = (c.bx() % per_head) * (c.dx() / WARP) + c.tx() / WARP;
+    const int lane = c.tx() & (WARP - 1);
+    if (j >= dim) return;
+    const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, rn = 2 * keys + d_inner;
+    float* col = s + (size_t(h) * dim + j) * dim;
+    float st[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) st[k] = col[lane + k * WARP];
+    const size_t q_off = size_t(hk) * dim + lane;
+    const size_t k_off = keys + q_off;
+    const size_t v_off = 2 * keys + size_t(h) * dim + j;
+    const size_t o_off = size_t(h) * dim + j;
+    for (int row = 0; row < rows; ++row) {
+        const float* x = qkv + size_t(row) * rn;
+        float ka[PER];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) ka[k] = x[k_off + k * WARP];
+        const float da = decay[size_t(row) * n_head + h];
+        const float sa = share[size_t(row) * n_head + h];
+        float sk = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) sk = sycl::fma(da * st[k], ka[k], sk);
+        sk = warp_sum(sk);
+        const float delta = (x[v_off] - sk) * sa;
+        float o = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const float nv = sycl::fma(da, st[k], ka[k] * delta);
+            st[k] = nv;
+            o = sycl::fma(nv, x[q_off + k * WARP], o);
+        }
+        o = warp_sum(o);
+        if (lane == 0) out[size_t(row) * d_inner + o_off] = o;
+    }
+#pragma unroll
+    for (int k = 0; k < PER; ++k) col[lane + k * WARP] = st[k];
+}
+
+// DG2 multi-column recurrence: no prefetch, k-major inner loops, q loaded in the second pass to keep live GRFs under
+// 256 so grf256_sg32 compiles with zero scratch spills on Arc A750.  Every column performs state_reg()'s exact FMAs
+// and warp_sum()s in the same order (bit-for-bit identical).
+template <int PER, int COLS>
+inline void state_reg_cols_dg2(const Cu& c, const float* qkv, const float* decay, const float* share, float* s,
+                               float* out, int dim, int n_head, int k_heads, int rows) {
+    const int sgs = c.dx() / WARP;
+    const int per_head = dim / (COLS * sgs);
+    const int h = c.bx() / per_head, hk = h % k_heads;
+    const int j0 = ((c.bx() % per_head) * sgs + c.tx() / WARP) * COLS;
+    const int lane = c.tx() & (WARP - 1);
+    const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, rn = 2 * keys + d_inner;
+    float st[COLS][PER];
+#pragma unroll
+    for (int i = 0; i < COLS; ++i) {
+        const float* col = s + (size_t(h) * dim + j0 + i) * dim;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) st[i][k] = col[lane + k * WARP];
+    }
+    const size_t q_off = size_t(hk) * dim + lane;
+    const size_t k_off = keys + q_off;
+    const size_t v_off = 2 * keys + size_t(h) * dim + j0;
+    const size_t o_off = size_t(h) * dim + j0 + lane;
+    for (int row = 0; row < rows; ++row) {
+        const float* x = qkv + size_t(row) * rn;
+        float ka[PER];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) ka[k] = x[k_off + k * WARP];
+        const float da = decay[size_t(row) * n_head + h];
+        const float sa = share[size_t(row) * n_head + h];
+        float sk[COLS];
+#pragma unroll
+        for (int i = 0; i < COLS; ++i) sk[i] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k)
+#pragma unroll
+            for (int i = 0; i < COLS; ++i) sk[i] = sycl::fma(da * st[i][k], ka[k], sk[i]);
+#pragma unroll
+        for (int i = 0; i < COLS; ++i) sk[i] = warp_sum(sk[i]);
+        float delta[COLS];
+#pragma unroll
+        for (int i = 0; i < COLS; ++i) delta[i] = (x[v_off + i] - sk[i]) * sa;
+        float o[COLS];
+#pragma unroll
+        for (int i = 0; i < COLS; ++i) o[i] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const float qv = x[q_off + k * WARP];
+#pragma unroll
+            for (int i = 0; i < COLS; ++i) {
+                const float nv = sycl::fma(da, st[i][k], ka[k] * delta[i]);
+                st[i][k] = nv;
+                o[i] = sycl::fma(nv, qv, o[i]);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < COLS; ++i) o[i] = warp_sum(o[i]);
+        if (lane < COLS) {
+            float v = o[0];
+#pragma unroll
+            for (int i = 1; i < COLS; ++i) v = lane == i ? o[i] : v;
+            out[size_t(row) * d_inner + o_off] = v;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < COLS; ++i) {
+        float* col = s + (size_t(h) * dim + j0 + i) * dim;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) col[lane + k * WARP] = st[i][k];
+    }
+}
+
 template <class F> void per_switch(int per, F f) {
     switch (per) {
     case 1: f(std::integral_constant<int, 1>{}); break;
@@ -650,7 +779,7 @@ namespace {
 // STRATA_SYCL_Q4_GDN_COLS=0 keeps state_reg() (also 2 or 8 columns, for the tests); q4_gdn_cols_force() (the tests)
 // wins over the environment.
 int g_gdn_cols_force = -1;
-int q4_gdn_cols(const sycl::device& dev) {
+int q4_gdn_cols(const sycl::device& dev, int rows) {
     if (g_gdn_cols_force >= 0) return g_gdn_cols_force;
     static const int env_c = [] {
         const char* v = std::getenv("STRATA_SYCL_Q4_GDN_COLS");
@@ -659,9 +788,11 @@ int q4_gdn_cols(const sycl::device& dev) {
         return c == 2 || c == 4 || c == 8 ? c : 0;
     }();
     if (env_c >= 0) return env_c;
-    // state_reg_cols<4, 4> was tuned on Xe2 (Arc B390); on DG2 (Arc A750) it is 42-71% slower than state_reg (cols=0),
-    // which is bit-for-bit identical (poly_tests/gdn_sig_test.cpp).
-    return strata::poly::xe::has_2d_block_io(dev) ? 4 : 0;
+    // Xe2 (Arc B390) uses the double-buffered state_reg_cols<4, 4>.  On non-Xe2 (DG2 Arc A750), state_reg_cols_dg2<4, 4>
+    // with grf256_sg32 (no prefetch, k-major) eliminates all scratch spills and beats state_reg() for rows >= 32;
+    // shorter decode calls use spill-reduced state_reg_nosnap().  Both are bit-for-bit identical to state_reg().
+    if (strata::poly::xe::has_2d_block_io(dev)) return 4;
+    return rows >= 32 ? 4 : 0;
 }
 
 // The four-column update sums its columns with warp_sums<4>() (dev.hpp: each column's warp_sum() bits, 6 exchanges
@@ -708,24 +839,39 @@ void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, co
     const float* decay = alpha;
     const float* share = beta;
     const float* qc = qkv;
-    if (dim == 128 && !snap && rows >= 64 && q4_gdn_chunk_on()) {
+    const sycl::device dev = q(stream).q.get_device();
+    const bool is_xe2 = strata::poly::xe::has_2d_block_io(dev);
+    if (dim == 128 && !snap && rows >= 64 && q4_gdn_chunk_on() && strata::poly::xe::has_xmx_tf32_n16(dev)) {
         gdn_chunked_scan(qc, decay, share, s, out, n_head, k_heads, rows, stream);
-    } else if (const int cols = q4_gdn_cols(q(stream).q.get_device()); cols > 0 && !snap && dim == 128 && rows > 1) {
-        constexpr int kSgs = 4;   // sub-groups a work-group
-        const int wgs = n_head * (dim / (cols * kSgs));
-        auto go = [&](auto cols_c, auto rs_c) {
-            constexpr int C = decltype(cols_c)::value;
-            constexpr bool RS = decltype(rs_c)::value;
-            const int wgs_c = n_head * (dim / (C * kSgs));
-            q(stream).parallel_for(grid(wgs_c, 1, 1, kSgs * WARP), [=](sycl::nd_item<3> it) STRATA_SG32 {
-                state_reg_cols<4, C, RS>(Cu{it}, qc, decay, share, s, out, dim, n_head, k_heads, rows);
+    } else if (const int cols = q4_gdn_cols(dev, rows); cols > 0 && !snap && dim == 128 && rows > 1) {
+        if (!is_xe2 && cols == 4) {
+            // 1 sub-group (32 work-items) per work-group, 256 GRFs/thread: zero spills on DG2
+            const int wgs = n_head * (dim / 4);
+            q(stream).parallel_for(grid(wgs, 1, 1, WARP), grf256_sg32<sycl::nd_item<3>>([=](sycl::nd_item<3> it) {
+                state_reg_cols_dg2<4, 4>(Cu{it}, qc, decay, share, s, out, dim, n_head, k_heads, rows);
+            }));
+        } else {
+            constexpr int kSgs = 4;   // sub-groups a work-group
+            auto go = [&](auto cols_c, auto rs_c) {
+                constexpr int C = decltype(cols_c)::value;
+                constexpr bool RS = decltype(rs_c)::value;
+                const int wgs_c = n_head * (dim / (C * kSgs));
+                q(stream).parallel_for(grid(wgs_c, 1, 1, kSgs * WARP), [=](sycl::nd_item<3> it) STRATA_SG32 {
+                    state_reg_cols<4, C, RS>(Cu{it}, qc, decay, share, s, out, dim, n_head, k_heads, rows);
+                });
+            };
+            if (cols == 2) go(std::integral_constant<int, 2>{}, std::false_type{});
+            else if (cols == 4 && q4_gdn_rs()) go(std::integral_constant<int, 4>{}, std::true_type{});
+            else if (cols == 4) go(std::integral_constant<int, 4>{}, std::false_type{});
+            else go(std::integral_constant<int, 8>{}, std::false_type{});
+        }
+    } else if (!is_xe2 && !snap) {
+        per_switch(dim / WARP, [&](auto per_c) {
+            constexpr int PER = decltype(per_c)::value;
+            q(stream).parallel_for(grid(blocks, 1, 1, threads), [=](sycl::nd_item<3> it) STRATA_SG32 {
+                state_reg_nosnap<PER>(Cu{it}, qc, decay, share, s, out, dim, n_head, k_heads, rows);
             });
-        };
-        (void) wgs;
-        if (cols == 2) go(std::integral_constant<int, 2>{}, std::false_type{});
-        else if (cols == 4 && q4_gdn_rs()) go(std::integral_constant<int, 4>{}, std::true_type{});
-        else if (cols == 4) go(std::integral_constant<int, 4>{}, std::false_type{});
-        else go(std::integral_constant<int, 8>{}, std::false_type{});
+        });
     } else {
         per_switch(dim / WARP, [&](auto per_c) {
             constexpr int PER = decltype(per_c)::value;
