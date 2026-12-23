@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -212,5 +213,554 @@ int main() {
         sycl::free(fk, q), sycl::free(fv, q), sycl::free(fq, q), sycl::free(fo, q), sycl::free(fs, q), sycl::free(fat, q);
     }
     unsetenv("STRATA_SYCL_ATTN_DEC");
+    // Q8_0 cache store kernels (store_q8, store_q8_at, store_q8_rows) and attend(Kvq8) parity
+    {
+        auto h_q8_block = [](const float* xr, int8_t* cr, uint16_t* sc) {
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j)
+                if (!std::isnan(xr[j])) amax = std::fmax(amax, std::fabs(xr[j]));
+            const float d = amax > 0.0f ? std::fmin(amax / 127.0f, 515.5f) : 0.0f;
+            const float id = d > 0.0f ? 1.0f / d : 0.0f;
+            *sc = sycl::bit_cast<uint16_t>(sycl::half(d));
+            for (int j = 0; j < 32; ++j) {
+                if (std::isnan(xr[j])) { cr[j] = 0; continue; }
+                float v = std::rint(xr[j] * id);
+                v = std::fmin(std::fmax(v, -127.0f), 127.0f);
+                cr[j] = static_cast<int8_t>(v);
+            }
+        };
+        const int n = kv * dim, nb = n / 32, rs = n + 64, rsb = rs / 32, cap_rows = 24, n_rows = 8;
+        std::mt19937 qr(42);
+        std::vector<float> hx(size_t(n_rows) * n);
+        for (auto& v : hx) v = nd(qr) * 2.5f;
+        // Edge blocks in row 0: all-zero, NaN, and extreme outlier (> 127 * 515.5)
+        for (int j = 0; j < 32; ++j) hx[j] = 0.0f;
+        hx[32 + 0] = std::numeric_limits<float>::quiet_NaN();
+        hx[32 + 1] = 1.0f;
+        hx[64 + 0] = 1.0e6f;
+        hx[64 + 1] = -std::numeric_limits<float>::infinity();
+        hx[64 + 2] = 515.5f * 10.0f;
+        std::vector<int8_t> ref_c(size_t(cap_rows) * rs, 77), got_c(ref_c.size(), 0);
+        std::vector<uint16_t> ref_s(size_t(cap_rows) * rsb, 0x1234), got_s(ref_s.size(), 0);
+        for (int r = 0; r < n_rows; ++r)
+            for (int b = 0; b < nb; ++b)
+                h_q8_block(hx.data() + size_t(r) * n + b * 32,
+                           ref_c.data() + size_t(r + 3) * rs + b * 32,
+                           ref_s.data() + size_t(r + 3) * rsb + b);
+        auto* dx = sycl::malloc_device<float>(hx.size(), q);
+        auto* dc = sycl::malloc_device<int8_t>(ref_c.size(), q);
+        auto* ds = sycl::malloc_device<uint16_t>(ref_s.size(), q);
+        auto* dat = sycl::malloc_device<long long>(16, q);
+        q.memcpy(dx, hx.data(), hx.size() * 4).wait();
+        q.fill<int8_t>(dc, 77, ref_c.size()).wait();
+        q.fill<uint16_t>(ds, 0x1234, ref_s.size()).wait();
+        strata::poly::store_q8(dx, dc, ds, n, 3, n_rows, nullptr, rs);
+        q.memcpy(got_c.data(), dc, got_c.size()).wait();
+        q.memcpy(got_s.data(), ds, got_s.size() * 2).wait();
+        const bool ok_s = (got_c == ref_c && got_s == ref_s);
+        std::printf("store_q8 (rs=%d, NaN/inf/zero/clamp): %s\n", rs, ok_s ? "ok" : "FAIL");
+        bad += !ok_s;
+
+        // store_q8_at with ring wrap
+        const int ring = 6;
+        const long long at_pos = 4;
+        std::vector<int8_t> ref_ac(size_t(ring) * rs, 55), got_ac(ref_ac.size(), 0);
+        std::vector<uint16_t> ref_as(size_t(ring) * rsb, 0x2345), got_as(ref_as.size(), 0);
+        for (int r = 0; r < 5; ++r) {
+            const int dst_r = int((at_pos + r) % ring);
+            for (int b = 0; b < nb; ++b)
+                h_q8_block(hx.data() + size_t(r) * n + b * 32,
+                           ref_ac.data() + size_t(dst_r) * rs + b * 32,
+                           ref_as.data() + size_t(dst_r) * rsb + b);
+        }
+        q.memcpy(dat, &at_pos, sizeof(at_pos)).wait();
+        q.fill<int8_t>(dc, 55, ref_ac.size()).wait();
+        q.fill<uint16_t>(ds, 0x2345, ref_as.size()).wait();
+        strata::poly::store_q8_at(dx, dc, ds, n, dat, 5, ring, nullptr, rs);
+        q.memcpy(got_ac.data(), dc, got_ac.size()).wait();
+        q.memcpy(got_as.data(), ds, got_as.size() * 2).wait();
+        const bool ok_at = (got_ac == ref_ac && got_as == ref_as);
+        std::printf("store_q8_at (ring=%d, rs=%d): %s\n", ring, rs, ok_at ? "ok" : "FAIL");
+        bad += !ok_at;
+
+        // store_q8_rows (3 sequences)
+        const int m_rows = 3;
+        long long h_at[6] = {2, 0, 5, 0, 1, 0};
+        q.memcpy(dat, h_at, sizeof(h_at)).wait();
+        int8_t* rc_d[m_rows];
+        uint16_t* rs_d[m_rows];
+        strata::poly::RowCaches rc{};
+        rc.rs = rs;
+        for (int i = 0; i < m_rows; ++i) {
+            rc_d[i] = sycl::malloc_device<int8_t>(size_t(8) * rs, q);
+            rs_d[i] = sycl::malloc_device<uint16_t>(size_t(8) * rsb, q);
+            q.memset(rc_d[i], 0, size_t(8) * rs).wait();
+            q.memset(rs_d[i], 0, size_t(8) * rsb * 2).wait();
+            rc.codes[i] = rc_d[i];
+            rc.scales[i] = rs_d[i];
+        }
+        strata::poly::store_q8_rows(dx, rc, n, dat, m_rows, nullptr);
+        q.wait();
+        bool ok_rows = true;
+        for (int i = 0; i < m_rows; ++i) {
+            std::vector<int8_t> rc_ref(size_t(8) * rs, 0), rc_got(size_t(8) * rs, 0);
+            std::vector<uint16_t> rs_ref(size_t(8) * rsb, 0), rs_got(size_t(8) * rsb, 0);
+            for (int b = 0; b < nb; ++b)
+                h_q8_block(hx.data() + size_t(i) * n + b * 32,
+                           rc_ref.data() + size_t(h_at[2 * i]) * rs + b * 32,
+                           rs_ref.data() + size_t(h_at[2 * i]) * rsb + b);
+            q.memcpy(rc_got.data(), rc_d[i], rc_got.size()).wait();
+            q.memcpy(rs_got.data(), rs_d[i], rs_got.size() * 2).wait();
+            ok_rows = ok_rows && (rc_got == rc_ref && rs_got == rs_ref);
+            sycl::free(rc_d[i], q), sycl::free(rs_d[i], q);
+        }
+        std::printf("store_q8_rows (3 seqs, rs=%d): %s\n", rs, ok_rows ? "ok" : "FAIL");
+        bad += !ok_rows;
+
+        // attend() reading Kvq8 populated by store_q8 vs double host reference
+        const int akeys = 640;
+        std::vector<float> hkf(size_t(akeys) * n), hvf(size_t(akeys) * n), hq8(size_t(n_head) * dim);
+        for (auto& v : hkf) v = nd(qr);
+        for (auto& v : hvf) v = nd(qr);
+        for (auto& v : hq8) v = nd(qr);
+        auto* dkf = sycl::malloc_device<float>(hkf.size(), q);
+        auto* dvf = sycl::malloc_device<float>(hvf.size(), q);
+        auto* dkc = sycl::malloc_device<int8_t>(size_t(akeys) * n, q);
+        auto* dks = sycl::malloc_device<uint16_t>(size_t(akeys) * nb, q);
+        auto* dvc = sycl::malloc_device<int8_t>(size_t(akeys) * n, q);
+        auto* dvs = sycl::malloc_device<uint16_t>(size_t(akeys) * nb, q);
+        auto* dq8 = sycl::malloc_device<float>(hq8.size(), q);
+        auto* do8 = sycl::malloc_device<float>(hq8.size(), q);
+        auto* dsc8 = sycl::malloc_device<float>(size_t(n_head) * akeys, q);
+        q.memcpy(dkf, hkf.data(), hkf.size() * 4).wait();
+        q.memcpy(dvf, hvf.data(), hvf.size() * 4).wait();
+        q.memcpy(dq8, hq8.data(), hq8.size() * 4).wait();
+        strata::poly::store_q8(dkf, dkc, dks, n, 0, akeys, nullptr);
+        strata::poly::store_q8(dvf, dvc, dvs, n, 0, akeys, nullptr);
+        const strata::poly::Kvq8 kq8{dkc, dks, (size_t) n}, vq8{dvc, dvs, (size_t) n};
+        strata::poly::attend(dq8, nullptr, nullptr, akeys - 1, 1, dsc8, 1, do8, dim, n_head, kv, scale,
+                             nullptr, 0, 0, false, nullptr, 0, size_t(n_head) * akeys, kq8, vq8);
+        std::vector<int8_t> hkc(size_t(akeys) * n), hvc(size_t(akeys) * n);
+        std::vector<uint16_t> hks(size_t(akeys) * nb), hvs(size_t(akeys) * nb);
+        std::vector<float> ho8(hq8.size());
+        q.memcpy(hkc.data(), dkc, hkc.size()).wait();
+        q.memcpy(hks.data(), dks, hks.size() * 2).wait();
+        q.memcpy(hvc.data(), dvc, hvc.size()).wait();
+        q.memcpy(hvs.data(), dvs, hvs.size() * 2).wait();
+        q.memcpy(ho8.data(), do8, ho8.size() * 4).wait();
+        auto dq_at = [&](const std::vector<int8_t>& c, const std::vector<uint16_t>& s, int k, int kvh, int d) {
+            const int idx = kvh * dim + d;
+            return double(c[size_t(k) * n + idx]) * double(float(sycl::bit_cast<sycl::half>(s[size_t(k) * nb + idx / 32])));
+        };
+        double worst = 0.0;
+        for (int h = 0; h < n_head; ++h) {
+            const int kvh = h / per;
+            std::vector<double> sc(akeys);
+            double mx = -1e300;
+            for (int k = 0; k < akeys; ++k) {
+                double dot = 0.0;
+                for (int d = 0; d < dim; ++d) dot += double(hq8[size_t(h) * dim + d]) * dq_at(hkc, hks, k, kvh, d);
+                sc[k] = dot * scale;
+                mx = std::max(mx, sc[k]);
+            }
+            double sum = 0.0;
+            for (double& v : sc) sum += (v = std::exp(v - mx));
+            for (int d = 0; d < dim; ++d) {
+                double acc = 0.0;
+                for (int k = 0; k < akeys; ++k) acc += sc[k] * dq_at(hvc, hvs, k, kvh, d);
+                worst = std::max(worst, std::fabs(acc / sum - ho8[size_t(h) * dim + d]));
+            }
+        }
+        const bool ok_a = worst < 1e-4;
+        std::printf("attend(Kvq8) %d keys: worst error %.2e %s\n", akeys, worst, ok_a ? "ok" : "FAIL");
+        bad += !ok_a;
+
+        // attend_batch() reading Kvq8 via kwork/vwork FP16 dequant + attend_batch_mkl
+        const int brows = 64;
+        std::vector<float> hqb(size_t(brows) * n_head * dim), hob(size_t(brows) * n_head * dim);
+        for (auto& v : hqb) v = nd(qr);
+        const size_t work_h = size_t(brows) * n;
+        const size_t sc_n = size_t(n_head) * brows * brows * 2 + 128;
+        const size_t wk_n = size_t(brows) * n_head * (dim + dim / 2 + 4) + 64;
+        auto* dqb = sycl::malloc_device<float>(hqb.size(), q);
+        auto* dob = sycl::malloc_device<float>(hob.size(), q);
+        auto* dkw = sycl::malloc_device<uint16_t>(work_h, q);
+        auto* dvw = sycl::malloc_device<uint16_t>(work_h, q);
+        auto* dscb = sycl::malloc_device<float>(sc_n, q);
+        auto* dwkb = sycl::malloc_device<float>(wk_n, q);
+        q.memcpy(dqb, hqb.data(), hqb.size() * 4).wait();
+        strata::poly::attend_batch(nullptr, dqb, nullptr, nullptr, 0, brows, dscb, sc_n, dwkb, dob, dim, n_head, kv,
+                                   scale, nullptr, 0, 0, false, kq8, vq8, dkw, dvw, work_h);
+        q.memcpy(hob.data(), dob, hob.size() * 4).wait();
+        double worst_b = 0.0, mag_b = 0.0;
+        for (int t = 0; t < brows; ++t)
+            for (int h = 0; h < n_head; ++h) {
+                const int kvh = h / per;
+                std::vector<double> sc(t + 1);
+                double mx = -1e300;
+                for (int k = 0; k <= t; ++k) {
+                    double dot = 0.0;
+                    for (int d = 0; d < dim; ++d)
+                        dot += double(hqb[(size_t(t) * n_head + h) * dim + d]) * dq_at(hkc, hks, k, kvh, d);
+                    sc[k] = dot * scale;
+                    mx = std::max(mx, sc[k]);
+                }
+                double sum = 0.0;
+                for (double& v : sc) sum += (v = std::exp(v - mx));
+                for (int d = 0; d < dim; ++d) {
+                    double acc = 0.0;
+                    for (int k = 0; k <= t; ++k) acc += sc[k] * dq_at(hvc, hvs, k, kvh, d);
+                    const double ref = acc / sum;
+                    mag_b = std::max(mag_b, std::fabs(ref));
+                    worst_b = std::max(worst_b, std::fabs(ref - hob[(size_t(t) * n_head + h) * dim + d]));
+                }
+            }
+        const bool ok_b = worst_b <= 1e-3 * mag_b;
+        std::printf("attend_batch(Kvq8, kwork/vwork) %d rows: max |out| %.4f, worst err %.2e (%.2e of max) %s\n",
+                    brows, mag_b, worst_b, worst_b / mag_b, ok_b ? "ok" : "FAIL");
+        bad += !ok_b;
+        sycl::free(dqb, q), sycl::free(dob, q), sycl::free(dkw, q), sycl::free(dvw, q);
+        sycl::free(dscb, q), sycl::free(dwkb, q);
+        sycl::free(dx, q), sycl::free(dc, q), sycl::free(ds, q), sycl::free(dat, q);
+        sycl::free(dkf, q), sycl::free(dvf, q), sycl::free(dkc, q), sycl::free(dks, q);
+        sycl::free(dvc, q), sycl::free(dvs, q), sycl::free(dq8, q), sycl::free(do8, q), sycl::free(dsc8, q);
+    }
+    // LFM2 shape (dim=64, n_head=32, kv=8, per=4):
+    // (a) attend_dec64_kernel (FP16 & Q8_0) parity across short, 4K, 8K + bit-exactness rows=4 vs rows=1
+    // (b) chunked attend_batch(Kvq8) above work_halves (2048 rows) at 4096 and 8192 keys + padded rs
+    {
+        const int ld = 64, lnh = 32, lkv = 8, lper = lnh / lkv, lrow = lkv * ld, lnb = lrow / 32;
+        const float lscale = 1.0f / std::sqrt(float(ld));
+        const int lmax_keys = 8192;
+        std::mt19937 lr(2026);
+        std::normal_distribution<float> lnd(0.f, 1.f);
+        std::vector<float> hkf(size_t(lmax_keys) * lrow), hvf(size_t(lmax_keys) * lrow);
+        std::vector<uint16_t> hkh(hkf.size()), hvh(hvf.size());
+        for (size_t i = 0; i < hkf.size(); ++i) {
+            sycl::half a(lnd(lr)), b(lnd(lr));
+            hkh[i] = sycl::bit_cast<uint16_t>(a);
+            hvh[i] = sycl::bit_cast<uint16_t>(b);
+            hkf[i] = float(a);
+            hvf[i] = float(b);
+        }
+        const int brows = 512;
+        std::vector<float> hq(size_t(brows) * lnh * ld);
+        for (auto& v : hq) v = lnd(lr);
+
+        auto* dkf = sycl::malloc_device<float>(hkf.size(), q);
+        auto* dvf = sycl::malloc_device<float>(hvf.size(), q);
+        auto* dkh = sycl::malloc_device<uint16_t>(hkh.size(), q);
+        auto* dvh = sycl::malloc_device<uint16_t>(hvh.size(), q);
+        auto* dq = sycl::malloc_device<float>(hq.size(), q);
+        auto* dout = sycl::malloc_device<float>(hq.size(), q);
+        auto* dref = sycl::malloc_device<float>(hq.size(), q);
+        const size_t lrs = lrow + 64, lrsb = lrs / 32;
+        auto* dkc = sycl::malloc_device<int8_t>(size_t(lmax_keys) * lrs, q);
+        auto* dks = sycl::malloc_device<uint16_t>(size_t(lmax_keys) * lrsb, q);
+        auto* dvc = sycl::malloc_device<int8_t>(size_t(lmax_keys) * lrs, q);
+        auto* dvs = sycl::malloc_device<uint16_t>(size_t(lmax_keys) * lrsb, q);
+        const size_t lsc_n = size_t(16) << 20;
+        auto* dsc = sycl::malloc_device<float>(lsc_n, q);
+        const size_t lwk_n = size_t(brows) * lnh * (ld + ld / 2 + 1) + 3 * size_t(brows) * lnh;
+        auto* dwk = sycl::malloc_device<float>(lwk_n, q);
+        const size_t work_h = size_t(2048) * lrow;   // matches Lfm2Moe::kQ8WorkRows = 2048
+        auto* dkw = sycl::malloc_device<uint16_t>(work_h, q);
+        auto* dvw = sycl::malloc_device<uint16_t>(work_h, q);
+        q.memcpy(dkf, hkf.data(), hkf.size() * 4).wait();
+        q.memcpy(dvf, hvf.data(), hvf.size() * 4).wait();
+        q.memcpy(dkh, hkh.data(), hkh.size() * 2).wait();
+        q.memcpy(dvh, hvh.data(), hvh.size() * 2).wait();
+        q.memcpy(dq, hq.data(), hq.size() * 4).wait();
+        strata::poly::store_q8(dkf, dkc, dks, lrow, 0, lmax_keys, nullptr, lrs);
+        strata::poly::store_q8(dvf, dvc, dvs, lrow, 0, lmax_keys, nullptr, lrs);
+        q.wait();
+        std::vector<int8_t> hkc(size_t(lmax_keys) * lrs), hvc(size_t(lmax_keys) * lrs);
+        std::vector<uint16_t> hks(size_t(lmax_keys) * lrsb), hvs(size_t(lmax_keys) * lrsb);
+        q.memcpy(hkc.data(), dkc, hkc.size()).wait();
+        q.memcpy(hks.data(), dks, hks.size() * 2).wait();
+        q.memcpy(hvc.data(), dvc, hvc.size()).wait();
+        q.memcpy(hvs.data(), dvs, hvs.size() * 2).wait();
+        const strata::poly::Kvq8 kq8{dkc, dks, lrs}, vq8{dvc, dvs, lrs};
+        auto dq_at = [&](const std::vector<int8_t>& c, const std::vector<uint16_t>& s, int k, int kvh, int d) {
+            const int idx = kvh * ld + d;
+            return double(c[size_t(k) * lrs + idx]) * double(float(sycl::bit_cast<sycl::half>(s[size_t(k) * lrsb + idx / 32])));
+        };
+
+        // (a) dim=64 decode FP16 & Q8_0 across short, 4K, 8K
+        for (int is_q8 = 0; is_q8 < 2; ++is_q8) {
+            for (long long lp : {17LL, 127LL, 300LL, 4095LL, 8188LL}) {
+                const int nrows = 4;
+                setenv("STRATA_SYCL_ATTN_DEC", "1", 1);
+                strata::poly::attend(dq, is_q8 ? nullptr : dkh, is_q8 ? nullptr : dvh, lp, nrows, dsc, nrows, dout,
+                                     ld, lnh, lkv, lscale, nullptr, 0, 0, false, nullptr, 0, lsc_n,
+                                     is_q8 ? kq8 : strata::poly::Kvq8{}, is_q8 ? vq8 : strata::poly::Kvq8{});
+                std::vector<float> got(size_t(nrows) * lnh * ld), one(size_t(lnh) * ld);
+                q.memcpy(got.data(), dout, got.size() * 4).wait();
+                double worst = 0.0;
+                int parted = 0;
+                for (int t = 0; t < nrows; ++t) {
+                    const long long p = lp + t;
+                    // bit-exactness against rows=1 (for positions well inside one kernel path)
+                    if (lp >= 256 || lp + nrows < 256) {
+                        strata::poly::attend(dq + size_t(t) * lnh * ld, is_q8 ? nullptr : dkh, is_q8 ? nullptr : dvh,
+                                             p, 1, dsc, 1, dref, ld, lnh, lkv, lscale, nullptr, 0, 0, false, nullptr, 0,
+                                             lsc_n, is_q8 ? kq8 : strata::poly::Kvq8{}, is_q8 ? vq8 : strata::poly::Kvq8{});
+                        q.memcpy(one.data(), dref, one.size() * 4).wait();
+                        if (std::memcmp(one.data(), got.data() + size_t(t) * lnh * ld, one.size() * 4)) ++parted;
+                    }
+                    // double host reference
+                    for (int h = 0; h < lnh; ++h) {
+                        const int kvh = h / lper;
+                        std::vector<double> sc(size_t(p) + 1);
+                        double mx = -1e300;
+                        for (long long k = 0; k <= p; ++k) {
+                            double dot = 0.0;
+                            for (int d = 0; d < ld; ++d) {
+                                const double kv_v = is_q8 ? dq_at(hkc, hks, int(k), kvh, d)
+                                                          : double(hkf[size_t(k) * lrow + size_t(kvh) * ld + d]);
+                                dot += double(hq[(size_t(t) * lnh + h) * ld + d]) * kv_v;
+                            }
+                            sc[size_t(k)] = dot * lscale;
+                            mx = std::max(mx, sc[size_t(k)]);
+                        }
+                        double sum = 0.0;
+                        for (double& v : sc) sum += (v = std::exp(v - mx));
+                        for (int d = 0; d < ld; ++d) {
+                            double acc = 0.0;
+                            for (long long k = 0; k <= p; ++k) {
+                                const double vv = is_q8 ? dq_at(hvc, hvs, int(k), kvh, d)
+                                                        : double(hvf[size_t(k) * lrow + size_t(kvh) * ld + d]);
+                                acc += sc[size_t(k)] * vv;
+                            }
+                            worst = std::max(worst, std::fabs(acc / sum - got[(size_t(t) * lnh + h) * ld + d]));
+                        }
+                    }
+                }
+                const bool ok = worst < 1e-4 && parted == 0;
+                bad += !ok;
+                std::printf("attend dim=64 %-4s pos=%4lld rows=%d: worst err %.2e, parted %d %s\n",
+                            is_q8 ? "q8_0" : "fp16", lp, nrows, worst, parted, ok ? "ok" : "FAIL");
+            }
+        }
+        // (b) attend_batch(Kvq8) with work_halves = 2048 rows (single chunk + multi-chunk 4096 & 8192 keys, padded rs)
+        for (int64_t bpos : {0LL, 2000LL, 3584LL, 7680LL}) {
+            strata::poly::attend_batch(nullptr, dq, nullptr, nullptr, bpos, brows, dsc, lsc_n, dwk, dout, ld, lnh,
+                                       lkv, lscale, nullptr, 0, 0, false, kq8, vq8, dkw, dvw, work_h);
+            setenv("STRATA_SYCL_ATTN_DEC", "0", 1);
+            strata::poly::attend(dq, nullptr, nullptr, bpos, brows, dsc, brows, dref, ld, lnh, lkv, lscale, nullptr,
+                                 0, 0, false, nullptr, 0, lsc_n, kq8, vq8);
+            std::vector<float> got(size_t(brows) * lnh * ld), ref(got.size());
+            q.memcpy(got.data(), dout, got.size() * 4).wait();
+            q.memcpy(ref.data(), dref, ref.size() * 4).wait();
+            double worst = 0.0, mag = 0.0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                mag = std::max(mag, std::fabs(double(ref[i])));
+                worst = std::max(worst, std::fabs(double(got[i]) - double(ref[i])));
+            }
+            // Spot-check double-precision host reference on boundary tokens/heads
+            double worst_h = 0.0;
+            for (int t : {0, 47, 48, 255, 511}) {
+                const long long p = bpos + t;
+                for (int h : {0, 15, 31}) {
+                    const int kvh = h / lper;
+                    std::vector<double> sc(size_t(p) + 1);
+                    double mx = -1e300;
+                    for (long long k = 0; k <= p; ++k) {
+                        double dot = 0.0;
+                        for (int d = 0; d < ld; ++d)
+                            dot += double(hq[(size_t(t) * lnh + h) * ld + d]) * dq_at(hkc, hks, int(k), kvh, d);
+                        sc[size_t(k)] = dot * lscale;
+                        mx = std::max(mx, sc[size_t(k)]);
+                    }
+                    double sum = 0.0;
+                    for (double& v : sc) sum += (v = std::exp(v - mx));
+                    for (int d = 0; d < ld; ++d) {
+                        double acc = 0.0;
+                        for (long long k = 0; k <= p; ++k) acc += sc[size_t(k)] * dq_at(hvc, hvs, int(k), kvh, d);
+                        worst_h = std::max(worst_h, std::fabs(acc / sum - got[(size_t(t) * lnh + h) * ld + d]));
+                    }
+                }
+            }
+            const bool ok = worst <= 2e-3 * mag && worst_h <= 2e-3 * mag;
+            bad += !ok;
+            std::printf("attend_batch(Kvq8) dim=64 keys=%4lld (rs=%zu): max %.4f, vs attend %.2e (%.2e), vs fp64 %.2e %s\n",
+                        (long long) (bpos + brows), lrs, mag, worst, worst / mag, worst_h, ok ? "ok" : "FAIL");
+        }
+        unsetenv("STRATA_SYCL_ATTN_DEC");
+        sycl::free(dkf, q), sycl::free(dvf, q), sycl::free(dkh, q), sycl::free(dvh, q);
+        sycl::free(dq, q), sycl::free(dout, q), sycl::free(dref, q);
+        sycl::free(dkc, q), sycl::free(dks, q), sycl::free(dvc, q), sycl::free(dvs, q);
+        sycl::free(dsc, q), sycl::free(dwk, q), sycl::free(dkw, q), sycl::free(dvw, q);
+    }
+    // Flint shape (dim=128, n_head=32, kv=4, per=8, sinks!=null):
+    // attend_batch (FP16 & Q8_0) for full attention (multi-chunk 4K) and sliding-window ring attention (wraparound).
+    {
+        const int fd = 128, fnh = 32, fkv = 4, frow = fkv * fd;
+        const float fscale = 1.0f / std::sqrt(float(fd));
+        const int fwin = 513, frows = 512, fring = fwin + frows;   // 1025, matches Flint::alloc_caches()
+        const int fmax_keys = 4096;
+        std::mt19937 fr(1337);
+        std::normal_distribution<float> fnd(0.f, 1.f);
+        std::vector<float> fkf(size_t(fmax_keys) * frow), fvf(fkf.size());
+        std::vector<uint16_t> fkh(fkf.size()), fvh(fvf.size());
+        for (size_t i = 0; i < fkf.size(); ++i) {
+            sycl::half a(fnd(fr)), b(fnd(fr));
+            fkh[i] = sycl::bit_cast<uint16_t>(a);
+            fvh[i] = sycl::bit_cast<uint16_t>(b);
+            fkf[i] = float(a);
+            fvf[i] = float(b);
+        }
+        std::vector<float> fq(size_t(frows) * fnh * fd), fsinks(fnh);
+        for (auto& v : fq) v = fnd(fr);
+        for (int h = 0; h < fnh; ++h) fsinks[h] = fnd(fr) * 2.0f + (h == 0 ? 5.0f : 0.0f);
+
+        auto* dkf = sycl::malloc_device<float>(fkf.size(), q);
+        auto* dvf = sycl::malloc_device<float>(fvf.size(), q);
+        auto* dkh = sycl::malloc_device<uint16_t>(fkh.size(), q);
+        auto* dvh = sycl::malloc_device<uint16_t>(fvh.size(), q);
+        auto* dkrh = sycl::malloc_device<uint16_t>(size_t(fring) * frow, q);
+        auto* dvrh = sycl::malloc_device<uint16_t>(size_t(fring) * frow, q);
+        auto* dkc = sycl::malloc_device<int8_t>(size_t(fmax_keys) * frow, q);
+        auto* dks = sycl::malloc_device<uint16_t>(size_t(fmax_keys) * (frow / 32), q);
+        auto* dvc = sycl::malloc_device<int8_t>(size_t(fmax_keys) * frow, q);
+        auto* dvs = sycl::malloc_device<uint16_t>(size_t(fmax_keys) * (frow / 32), q);
+        auto* dkrc = sycl::malloc_device<int8_t>(size_t(fring) * frow, q);
+        auto* dkrs = sycl::malloc_device<uint16_t>(size_t(fring) * (frow / 32), q);
+        auto* dvrc = sycl::malloc_device<int8_t>(size_t(fring) * frow, q);
+        auto* dvrs = sycl::malloc_device<uint16_t>(size_t(fring) * (frow / 32), q);
+        auto* dq = sycl::malloc_device<float>(fq.size(), q);
+        auto* dsinks = sycl::malloc_device<float>(fnh, q);
+        auto* dout = sycl::malloc_device<float>(fq.size(), q);
+        auto* dref = sycl::malloc_device<float>(fq.size(), q);
+        const size_t fsc_n = size_t(16) << 20;
+        auto* dsc = sycl::malloc_device<float>(fsc_n, q);
+        const size_t fwk_n = size_t(frows) * fnh * (fd + fd / 2 + 1) + 3 * size_t(frows) * fnh;
+        auto* dwk = sycl::malloc_device<float>(fwk_n, q);
+        const size_t fwork_h = size_t(2048) * frow;
+        auto* dkw = sycl::malloc_device<uint16_t>(fwork_h, q);
+        auto* dvw = sycl::malloc_device<uint16_t>(fwork_h, q);
+
+        q.memcpy(dkf, fkf.data(), fkf.size() * 4).wait();
+        q.memcpy(dvf, fvf.data(), fvf.size() * 4).wait();
+        q.memcpy(dkh, fkh.data(), fkh.size() * 2).wait();
+        q.memcpy(dvh, fvh.data(), fvh.size() * 2).wait();
+        q.memcpy(dq, fq.data(), fq.size() * 4).wait();
+        q.memcpy(dsinks, fsinks.data(), fnh * 4).wait();
+        strata::poly::store_q8(dkf, dkc, dks, frow, 0, fmax_keys, nullptr);
+        strata::poly::store_q8(dvf, dvc, dvs, frow, 0, fmax_keys, nullptr);
+        q.wait();
+
+        const strata::poly::Kvq8 kq_full{dkc, dks}, vq_full{dvc, dvs};
+        const strata::poly::Kvq8 kq_ring{dkrc, dkrs}, vq_ring{dvrc, dvrs};
+        struct FCase { const char* name; int64_t pos; int win; int ring; };
+        const FCase fcases[] = {
+            {"full-512", 0, 0, 0},
+            {"full-4096", 3584, 0, 0},
+            {"swa-start", 0, fwin, fring},
+            {"swa-wrap", 3584, fwin, fring},
+        };
+        for (const FCase& fc : fcases) {
+            if (fc.ring > 0) {
+                const int64_t end = fc.pos + frows;
+                const int64_t lo = std::max<int64_t>(0, end - fc.ring);
+                for (int64_t p = lo; p < end; ++p) {
+                    const int64_t rr = p % fc.ring;
+                    q.memcpy(dkrh + size_t(rr) * frow, dkh + size_t(p) * frow, size_t(frow) * 2);
+                    q.memcpy(dvrh + size_t(rr) * frow, dvh + size_t(p) * frow, size_t(frow) * 2);
+                    q.memcpy(dkrc + size_t(rr) * frow, dkc + size_t(p) * frow, size_t(frow));
+                    q.memcpy(dkrs + size_t(rr) * (frow / 32), dks + size_t(p) * (frow / 32), size_t(frow / 32) * 2);
+                    q.memcpy(dvrc + size_t(rr) * frow, dvc + size_t(p) * frow, size_t(frow));
+                    q.memcpy(dvrs + size_t(rr) * (frow / 32), dvs + size_t(p) * (frow / 32), size_t(frow / 32) * 2);
+                }
+                q.wait();
+            }
+            for (int is_q8 = 0; is_q8 < 2; ++is_q8) {
+                const uint16_t* kc = is_q8 ? nullptr : (fc.ring ? dkrh : dkh);
+                const uint16_t* vc = is_q8 ? nullptr : (fc.ring ? dvrh : dvh);
+                const strata::poly::Kvq8 kq = is_q8 ? (fc.ring ? kq_ring : kq_full) : strata::poly::Kvq8{};
+                const strata::poly::Kvq8 vq = is_q8 ? (fc.ring ? vq_ring : vq_full) : strata::poly::Kvq8{};
+                strata::poly::attend_batch(nullptr, dq, kc, vc, fc.pos, frows, dsc, fsc_n, dwk, dout, fd, fnh, fkv,
+                                           fscale, nullptr, fc.win, fc.ring, false, kq, vq, is_q8 ? dkw : nullptr,
+                                           is_q8 ? dvw : nullptr, is_q8 ? fwork_h : 0, dsinks);
+                setenv("STRATA_SYCL_ATTN_DEC", "0", 1);
+                strata::poly::attend(dq, kc, vc, fc.pos, frows, dsc, frows, dref, fd, fnh, fkv, fscale, nullptr,
+                                     fc.win, fc.ring, false, nullptr, 0, fsc_n, kq, vq, dsinks);
+                std::vector<float> got(fq.size()), ref(fq.size());
+                q.memcpy(got.data(), dout, got.size() * 4).wait();
+                q.memcpy(ref.data(), dref, ref.size() * 4).wait();
+                double worst = 0.0, mag = 0.0;
+                for (size_t i = 0; i < got.size(); ++i) {
+                    mag = std::max(mag, std::fabs(double(ref[i])));
+                    worst = std::max(worst, std::fabs(double(got[i]) - double(ref[i])));
+                }
+                const bool ok = worst <= 2e-3 * mag;
+                bad += !ok;
+                std::printf("attend_batch dim=128 %-4s %-9s (win=%d ring=%d sinks): max %.4f, err %.2e (%.2e) %s\n",
+                            is_q8 ? "q8_0" : "fp16", fc.name, fc.win, fc.ring, mag, worst, worst / mag, ok ? "ok" : "FAIL");
+            }
+        }
+        unsetenv("STRATA_SYCL_ATTN_DEC");
+        // attend_dec128_kernel (FP16 & Q8_0, full & SWA+ring, sinks) vs attend_kernel<4> and rows=1 parity
+        {
+            const int drows = 4;
+            struct DCase { const char* name; int64_t pos; int win; int ring; };
+            const DCase dcases[] = {
+                {"full-300", 300, 0, 0},
+                {"full-4092", 4092, 0, 0},
+                {"swa-300", 300, fwin, fring},
+                {"swa-4092", 4092, fwin, fring},
+            };
+            for (const DCase& dc : dcases) {
+                if (dc.ring > 0) {
+                    const int64_t end = dc.pos + drows;
+                    const int64_t lo = std::max<int64_t>(0, end - dc.ring);
+                    for (int64_t p = lo; p < end; ++p) {
+                        const int64_t rr = p % dc.ring;
+                        q.memcpy(dkrh + size_t(rr) * frow, dkh + size_t(p) * frow, size_t(frow) * 2);
+                        q.memcpy(dvrh + size_t(rr) * frow, dvh + size_t(p) * frow, size_t(frow) * 2);
+                        q.memcpy(dkrc + size_t(rr) * frow, dkc + size_t(p) * frow, size_t(frow));
+                        q.memcpy(dkrs + size_t(rr) * (frow / 32), dks + size_t(p) * (frow / 32), size_t(frow / 32) * 2);
+                        q.memcpy(dvrc + size_t(rr) * frow, dvc + size_t(p) * frow, size_t(frow));
+                        q.memcpy(dvrs + size_t(rr) * (frow / 32), dvs + size_t(p) * (frow / 32), size_t(frow / 32) * 2);
+                    }
+                    q.wait();
+                }
+                for (int is_q8 = 0; is_q8 < 2; ++is_q8) {
+                    const uint16_t* kc = is_q8 ? nullptr : (dc.ring ? dkrh : dkh);
+                    const uint16_t* vc = is_q8 ? nullptr : (dc.ring ? dvrh : dvh);
+                    const strata::poly::Kvq8 kq = is_q8 ? (dc.ring ? kq_ring : kq_full) : strata::poly::Kvq8{};
+                    const strata::poly::Kvq8 vq = is_q8 ? (dc.ring ? vq_ring : vq_full) : strata::poly::Kvq8{};
+                    setenv("STRATA_SYCL_ATTN_DEC", "1", 1);
+                    strata::poly::attend(dq, kc, vc, dc.pos, drows, dsc, drows, dout, fd, fnh, fkv, fscale, nullptr,
+                                         dc.win, dc.ring, false, nullptr, 0, fsc_n, kq, vq, dsinks);
+                    setenv("STRATA_SYCL_ATTN_DEC", "0", 1);
+                    strata::poly::attend(dq, kc, vc, dc.pos, drows, dsc, drows, dref, fd, fnh, fkv, fscale, nullptr,
+                                         dc.win, dc.ring, false, nullptr, 0, fsc_n, kq, vq, dsinks);
+                    std::vector<float> got(size_t(drows) * fnh * fd), ref(got.size()), one(size_t(fnh) * fd);
+                    q.memcpy(got.data(), dout, got.size() * 4).wait();
+                    q.memcpy(ref.data(), dref, ref.size() * 4).wait();
+                    double worst = 0.0;
+                    for (size_t i = 0; i < got.size(); ++i)
+                        worst = std::max(worst, std::fabs(double(got[i]) - double(ref[i])));
+                    setenv("STRATA_SYCL_ATTN_DEC", "1", 1);
+                    strata::poly::attend(dq, kc, vc, dc.pos, 1, dsc, 1, dref, fd, fnh, fkv, fscale, nullptr,
+                                         dc.win, dc.ring, false, nullptr, 0, fsc_n, kq, vq, dsinks);
+                    q.memcpy(one.data(), dref, one.size() * 4).wait();
+                    const int row0_diff = std::memcmp(one.data(), got.data(), one.size() * 4) != 0 ? 1 : 0;
+                    const bool ok = worst < 1e-4 && row0_diff == 0;
+                    bad += !ok;
+                    std::printf("attend dec128 %-4s %-9s (win=%d ring=%d sinks): worst err %.2e, row0_diff %d %s\n",
+                                is_q8 ? "q8_0" : "fp16", dc.name, dc.win, dc.ring, worst, row0_diff, ok ? "ok" : "FAIL");
+                }
+            }
+            unsetenv("STRATA_SYCL_ATTN_DEC");
+        }
+        sycl::free(dkf, q), sycl::free(dvf, q), sycl::free(dkh, q), sycl::free(dvh, q);
+        sycl::free(dkrh, q), sycl::free(dvrh, q);
+        sycl::free(dkc, q), sycl::free(dks, q), sycl::free(dvc, q), sycl::free(dvs, q);
+        sycl::free(dkrc, q), sycl::free(dkrs, q), sycl::free(dvrc, q), sycl::free(dvrs, q);
+        sycl::free(dq, q), sycl::free(dsinks, q), sycl::free(dout, q), sycl::free(dref, q);
+        sycl::free(dsc, q), sycl::free(dwk, q), sycl::free(dkw, q), sycl::free(dvw, q);
+    }
     return bad ? 1 : 0;
 }
