@@ -622,8 +622,39 @@ void swiglu_quant(unsigned gx, unsigned gy, unsigned bx, void* st, const float* 
     });
 }
 
+// Exact IEEE-754 binary64 -> binary32 conversion using integer ops only (no fp64 hardware/aspect needed).
+inline float df64_bits_to_f32(uint64_t u) {
+    const uint32_t sign = (uint32_t) ((u >> 32) & 0x80000000u);
+    const int exp = (int) ((u >> 52) & 0x7FFu);
+    const uint64_t mant = u & 0x000FFFFFFFFFFFFFULL;
+    if (exp == 0) return sycl::bit_cast<float>(sign);
+    if (exp == 0x7FF) return sycl::bit_cast<float>(sign | 0x7F800000u | (mant ? 0x00400000u : 0u));
+    const int e32 = exp - 1023 + 127;
+    if (e32 >= 255) return sycl::bit_cast<float>(sign | 0x7F800000u);
+    if (e32 <= 0) {
+        const int shift = 1 - e32 + 29;
+        if (shift >= 53) return sycl::bit_cast<float>(sign);
+        const uint64_t m = mant | 0x0010000000000000ULL;
+        const uint32_t f = (uint32_t) (m >> shift);
+        return sycl::bit_cast<float>(sign | f);
+    }
+    const uint32_t round_bit = (uint32_t) ((mant >> 28) & 1u);
+    const uint32_t sticky = (mant & 0x0FFFFFFFULL) != 0 ? 1u : 0u;
+    const uint32_t lsb = (uint32_t) ((mant >> 29) & 1u);
+    uint32_t bits = sign | ((uint32_t) e32 << 23) | (uint32_t) (mant >> 29);
+    if (round_bit && (sticky || lsb)) bits += 1u;
+    return sycl::bit_cast<float>(bits);
+}
+
 void rope_inv(unsigned gx, unsigned bx, void* st, double theta, double* inv) {
-    Q(st).parallel_for(G(gx, 1, bx), [=](sycl::nd_item<3> it) {
+    sycl::queue& qq = Q(st);
+    if (!qq.get_device().has(sycl::aspect::fp64)) {
+        double h[64];
+        for (int i = 0; i < 64; ++i) h[i] = std::pow(theta, -(double) (2 * i) / (double) kHd);
+        qq.memcpy(inv, h, sizeof(h)).wait();
+        return;
+    }
+    qq.parallel_for(G(gx, 1, bx), [=](sycl::nd_item<3> it) {
         const int i = (int) it.get_local_id(2);   // 64 work-items
         inv[i] = sycl::pow(theta, -(double) (2 * i) / (double) kHd);
     });
@@ -631,7 +662,22 @@ void rope_inv(unsigned gx, unsigned bx, void* st, double theta, double* inv) {
 
 void rope_table_inv(unsigned gx, unsigned bx, void* st, const int32_t* pos, int rows, const double* inv_tab,
                     float* table) {
-    Q(st).parallel_for(G(gx, 1, bx), [=](sycl::nd_item<3> it) {
+    sycl::queue& qq = Q(st);
+    if (!qq.get_device().has(sycl::aspect::fp64)) {
+        const uint64_t* inv_u = reinterpret_cast<const uint64_t*>(inv_tab);
+        qq.parallel_for(G(gx, 1, bx), [=](sycl::nd_item<3> it) {
+            const int r = (int) it.get_group(2), i = (int) it.get_local_id(2);   // 64 work-items
+            if (r >= rows) return;
+            const float inv = df64_bits_to_f32(inv_u[i]);
+            constexpr float kTwoPi = 6.2831853071795864769f;
+            float ang = (float) pos[r] * inv;
+            ang -= kTwoPi * sycl::rint(ang / kTwoPi);   // [-pi, pi]
+            table[(r * 2 + 0) * 64 + i] = sycl::cos(ang);
+            table[(r * 2 + 1) * 64 + i] = sycl::sin(ang);
+        });
+        return;
+    }
+    qq.parallel_for(G(gx, 1, bx), [=](sycl::nd_item<3> it) {
         const int r = (int) it.get_group(2), i = (int) it.get_local_id(2);   // 64 work-items
         if (r >= rows) return;
         const double inv = inv_tab[i];
