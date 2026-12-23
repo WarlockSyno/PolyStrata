@@ -71006,6 +71006,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_MMVQ_DG2",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/mmvq.cpp",
+     "line": 724,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "auto",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: DG2 flat-scalar SG16/SG32 mmvq/mmvq_ids kernels (=0 original path, =1 force on; defaults on where !has_2d_block_io)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_MMVQ_SPLIT",
    "backends": [
     "sycl"
