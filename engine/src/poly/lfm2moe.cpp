@@ -79,6 +79,9 @@ void Lfm2Moe::load_geometry() {
     // this architecture puts no limit on a SwiGLU's inputs
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
     clamp_shexp_ = clamp_exp_;
+#if defined(STRATA_GPU_SYCL)
+    swiglu_q8_ = true;
+#endif
 }
 
 void Lfm2Moe::load_layer(int il) {
