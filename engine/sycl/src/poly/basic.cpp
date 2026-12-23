@@ -707,6 +707,83 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
     });
 }
 
+// LFM2's gated short convolution (llama.cpp's shortconv block): exact SYCL port of CUDA's shortconv_kernel,
+// shortconv_rows_kernel, shortconv_state_kernel, and shortconv_seqs_kernel (src/poly/kernels.cu).
+void shortconv(const float* bcx, float* state, const float* w, float* out, int channels, int rows, void* stream,
+               float* snap, size_t stride, unsigned snaps) {
+    constexpr int kConvRows = 16;   // CUDA's CONV_ROWS
+    if (rows <= 0 || channels <= 0) return;
+    if (rows >= kConvRows && (!snap || !snaps)) {
+        q(stream).parallel_for(sycl::range<2>(size_t(rows), size_t(channels)), [=](sycl::id<2> id) {
+            const int row = (int) id[0], c = (int) id[1];
+            const float* wc = w + 3 * size_t(c);
+            auto bx = [&](int r) {
+                if (r < 0) return state[size_t(c) * 2 + 2 + r];
+                const float* in = bcx + size_t(r) * 3 * channels;
+                return in[c] * in[2 * channels + c];
+            };
+            const float y = bx(row - 2) * wc[0] + bx(row - 1) * wc[1] + bx(row) * wc[2];
+            out[size_t(row) * channels + c] = bcx[size_t(row) * 3 * channels + channels + c] * y;
+        });
+        q(stream).parallel_for(sycl::range<1>(size_t(channels)), [=](sycl::id<1> id) {
+            const int c = (int) id[0];
+            float* st = state + size_t(c) * 2;
+            auto bx = [&](int r) {
+                if (r < 0) return st[2 + r];
+                const float* in = bcx + size_t(r) * 3 * channels;
+                return in[c] * in[2 * channels + c];
+            };
+            const float a = bx(rows - 2), b = bx(rows - 1);
+            st[0] = a;
+            st[1] = b;
+        });
+        return;
+    }
+    q(stream).parallel_for(sycl::range<1>(size_t(channels)), [=](sycl::id<1> id) {
+        const int c = (int) id[0];
+        const float* wc = w + 3 * size_t(c);
+        float* st = state + size_t(c) * 2;
+        float s0 = st[0], s1 = st[1];
+        for (int row = 0; row < rows; ++row) {
+            const float* in = bcx + size_t(row) * 3 * channels;
+            const float bx = in[c] * in[2 * channels + c];
+            const float y = s0 * wc[0] + s1 * wc[1] + bx * wc[2];
+            s0 = s1;
+            s1 = bx;
+            out[size_t(row) * channels + c] = in[channels + c] * y;
+            if (snap && row < 32 && ((snaps >> row) & 1u)) {
+                float* m = snap + size_t(sycl::popcount(snaps & ((1u << row) - 1u))) * stride + size_t(c) * 2;
+                m[0] = s0;
+                m[1] = s1;
+            }
+        }
+        st[0] = s0;
+        st[1] = s1;
+    });
+}
+
+void shortconv_seqs(const float* bcx, const SeqStates& seqs, const float* w, float* out, int channels, void* stream) {
+    if (seqs.n < 1 || seqs.n > SeqStates::kMax) throw std::invalid_argument("shortconv_seqs: 1 to 32 sequences");
+    if (channels <= 0) return;
+    const SeqStates sq = seqs;
+    q(stream).parallel_for(sycl::range<2>(size_t(sq.n), size_t(channels)), [=](sycl::id<2> id) {
+        const int k = (int) id[0], c = (int) id[1];
+        const float* wc = w + 3 * size_t(c);
+        float* st = sq.state[k] + size_t(c) * 2;
+        float s0 = st[0], s1 = st[1];
+        for (int row = sq.first[k]; row < sq.first[k] + sq.rows[k]; ++row) {
+            const float* in = bcx + size_t(row) * 3 * channels;
+            const float bx = in[c] * in[2 * channels + c];
+            const float y = s0 * wc[0] + s1 * wc[1] + bx * wc[2];
+            s0 = s1;
+            s1 = bx;
+            out[size_t(row) * channels + c] = in[channels + c] * y;
+        }
+        st[0] = s0;
+        st[1] = s1;
+    });
+}
+
 // ---- the gated delta net over a prompt batch, 64 tokens a chunk (Gated DeltaNet's chunked form; its products on the
 // XMX engines in tf32, float sums).
 // For value head h with state M (value rows j, key columns i) and a chunk's tokens t = 0..63, g_t the sum of the log
@@ -2479,6 +2556,14 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
         default: throw std::invalid_argument("attend: SYCL takes heads of 64, 128, 256 or 512 values");
         }
     }
+}
+
+// Match CUDA's SPLIT_KEYS=64 sizing so callers always allocate enough scratch for attend()'s split runs.
+size_t attend_split_floats(int chunk, int n_head, int max_rows, int dim) {
+    if (chunk <= 0 || n_head <= 0 || max_rows <= 0 || dim <= 0) return 0;
+    constexpr size_t kSplitKeys = 64;
+    const size_t blocks = (size_t(max_rows) + kSplitKeys - 1) / kSplitKeys;
+    return size_t(chunk) * size_t(n_head) * blocks * size_t(dim + 2);
 }
 
 // ---- routing on the card (route_rows), the experts' sum

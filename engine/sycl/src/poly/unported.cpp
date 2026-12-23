@@ -26,8 +26,8 @@
 auto strata::poly::attend_int8(float const*, strata::poly::KvInt8, strata::poly::KvInt8, strata::poly::KvInt8, long, int, float*, int, float*, int, int, int, float, void*, int, int, bool, long long const*, int) -> void { strata_poly_sycl_unported("poly::attend_int8"); }
 auto strata::poly::attend_int8_mixed(float const*, strata::poly::KvInt8, strata::poly::KvInt8, unsigned short const*, long, int, float*, int, float*, int, int, int, float, void*, int, int, bool, long long const*, int) -> void { strata_poly_sycl_unported("poly::attend_int8_mixed"); }
 auto strata::poly::attend_seqs(strata::poly::AttnSeqs const&, int, int, int, float, void*) -> void { strata_poly_sycl_unported("poly::attend_seqs"); }
-auto strata::poly::attend_seqs_plan(strata::poly::AttnSeqs&, float*, unsigned long, int, int, int, int) -> bool { strata_poly_sycl_unported("poly::attend_seqs_plan"); }
-auto strata::poly::attend_split_floats(int, int, int, int) -> size_t { strata_poly_sycl_unported("poly::attend_split_floats"); }
+// No attend_seqs kernels on SYCL yet; return false so attn_rows() falls back to per-row attend().
+auto strata::poly::attend_seqs_plan(strata::poly::AttnSeqs&, float*, unsigned long, int, int, int, int) -> bool { return false; }
 auto strata::poly::bell_ack(strata::poly::ExpertBell*, unsigned int, void*) -> void { strata_poly_sycl_unported("poly::bell_ack"); }
 auto strata::poly::bell_add(strata::poly::ExpertBell const*, unsigned int const*, float const*, float*, int, void*) -> void { strata_poly_sycl_unported("poly::bell_add"); }
 auto strata::poly::bell_add_defer(strata::poly::ExpertBell const*, unsigned int*, float const*, float*, float const*, float const*, float*, int, void*) -> void { strata_poly_sycl_unported("poly::bell_add_defer"); }
@@ -99,8 +99,6 @@ auto strata::poly::q4_lm_head_sm120_destroy(strata::poly::Q4BitplaneHead*) -> vo
 auto strata::poly::q4_qsa_attend_nvfp4(float const*, unsigned char const*, unsigned char const*, int const*, int, int const*, float*, float*, unsigned long, int, int, int, int, float, int, void*) -> void { strata_poly_sycl_unported("poly::q4_qsa_attend_nvfp4"); }
 auto strata::poly::q4_qsa_attend_nvfp4_tc(bool) -> void {}
 auto strata::poly::scale_rows(float*, long, int, int, int const*, float const*, bool, void*) -> void { strata_poly_sycl_unported("poly::scale_rows"); }
-auto strata::poly::shortconv(float const*, float*, float const*, float*, int, int, void*, float*, unsigned long, unsigned int) -> void { strata_poly_sycl_unported("poly::shortconv"); }
-auto strata::poly::shortconv_seqs(float const*, strata::poly::SeqStates const&, float const*, float*, int, void*) -> void { strata_poly_sycl_unported("poly::shortconv_seqs"); }
 auto strata::poly::softcap(float*, unsigned long, float, void*) -> void { strata_poly_sycl_unported("poly::softcap"); }
 auto strata::poly::store_int8(float const*, signed char*, unsigned short*, int, int, long, int, void*) -> void { strata_poly_sycl_unported("poly::store_int8"); }
 auto strata::poly::store_int8_at(float const*, signed char*, unsigned short*, int, int, int, long long const*, int, void*) -> void { strata_poly_sycl_unported("poly::store_int8_at"); }
