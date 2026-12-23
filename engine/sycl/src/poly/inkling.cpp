@@ -1857,12 +1857,184 @@ void route_gate5_launch(const float* logits, int n_expert, int n_used, int rows,
 }
 }  // namespace
 
+namespace {
+// Pure FP32 double-float fallback for GPUs without aspect::fp64 (e.g. Alchemist/DG2).
+// Zero double types/ops in route_gate5_launch_f32 so IGC compiles its split kernel without FP64 emulation,
+// while matching gate5_exp/gate5_div/gate5_sigmoid bit-for-bit (0 ULPs vs the FP64 reference).
+struct Gate5Df { float hi, lo; };
+inline Gate5Df g5_two_sum(float a, float b) {
+    const float s = a + b;
+    const float v = s - a;
+    return {s, (a - (s - v)) + (b - v)};
+}
+inline Gate5Df g5_quick_two_sum(float a, float b) {
+    const float s = a + b;
+    return {s, b - (s - a)};
+}
+inline Gate5Df g5_two_prod(float a, float b) {
+    const float p = a * b;
+    return {p, sycl::fma(a, b, -p)};
+}
+inline Gate5Df g5_df_add(Gate5Df a, Gate5Df b) {
+    Gate5Df s = g5_two_sum(a.hi, b.hi);
+    const Gate5Df t = g5_two_sum(a.lo, b.lo);
+    s.lo += t.hi;
+    s = g5_quick_two_sum(s.hi, s.lo);
+    s.lo += t.lo;
+    return g5_quick_two_sum(s.hi, s.lo);
+}
+inline Gate5Df g5_df_add_f(Gate5Df a, float b) {
+    Gate5Df s = g5_two_sum(a.hi, b);
+    s.lo += a.lo;
+    return g5_quick_two_sum(s.hi, s.lo);
+}
+inline Gate5Df g5_df_mul(Gate5Df a, Gate5Df b) {
+    Gate5Df p = g5_two_prod(a.hi, b.hi);
+    p.lo += a.hi * b.lo + a.lo * b.hi;
+    return g5_quick_two_sum(p.hi, p.lo);
+}
+inline Gate5Df g5_rem_exact(float a, float b, float c) {
+    const Gate5Df p = g5_two_prod(c, b);
+    return g5_df_add_f(g5_two_sum(a, -p.hi), -p.lo);
+}
+inline bool g5_abs_df_less(Gate5Df x, Gate5Df y) {
+    float xhi = x.hi, xlo = x.lo;
+    if (xhi < 0.0f || (xhi == 0.0f && xlo < 0.0f)) xhi = -xhi, xlo = -xlo;
+    float yhi = y.hi, ylo = y.lo;
+    if (yhi < 0.0f || (yhi == 0.0f && ylo < 0.0f)) yhi = -yhi, ylo = -ylo;
+    return xhi != yhi ? xhi < yhi : xlo < ylo;
+}
+inline bool g5_abs_df_eq(Gate5Df x, Gate5Df y) {
+    float xhi = x.hi, xlo = x.lo;
+    if (xhi < 0.0f || (xhi == 0.0f && xlo < 0.0f)) xhi = -xhi, xlo = -xlo;
+    float yhi = y.hi, ylo = y.lo;
+    if (yhi < 0.0f || (yhi == 0.0f && ylo < 0.0f)) yhi = -yhi, ylo = -ylo;
+    return xhi == yhi && xlo == ylo;
+}
+inline float gate5_exp_f32(float y) {
+    if (y > 200.0f) return std::numeric_limits<float>::infinity();
+    if (y < -200.0f) return 0.0f;
+    const float k = sycl::rint(y * 1.4426950408889634f);
+    // 14-bit exact chunks of ln(2): k * c0..c2 are exact in FP32 for |k| <= 289.
+    constexpr float kLn2_0 = 0x1.62e000p-1f;
+    constexpr float kLn2_1 = 0x1.0bf800p-15f;
+    constexpr float kLn2_2 = 0x1.f47000p-30f;
+    constexpr float kLn2_3 = 0x1.ef0000p-45f;
+    Gate5Df r = g5_two_sum(y, -(k * kLn2_0));
+    r = g5_df_add_f(r, -(k * kLn2_1));
+    r = g5_df_add_f(r, -(k * kLn2_2));
+    r = g5_df_add_f(r, -(k * kLn2_3));
+    constexpr Gate5Df kInvFact[12] = {
+        {0x1.0000000000000p+0f, 0x0.0p+0f},             // 1/1!
+        {0x1.0000000000000p-1f, 0x0.0p+0f},             // 1/2!
+        {0x1.5555560000000p-3f, -0x1.5555560000000p-28f}, // 1/3!
+        {0x1.5555560000000p-5f, -0x1.5555560000000p-30f}, // 1/4!
+        {0x1.1111120000000p-7f, -0x1.ddddde0000000p-32f}, // 1/5!
+        {0x1.6c16c20000000p-10f, -0x1.27d27e0000000p-35f}, // 1/6!
+        {0x1.a01a020000000p-13f, -0x1.7f97fa0000000p-39f}, // 1/7!
+        {0x1.a01a020000000p-16f, -0x1.7f97fa0000000p-42f}, // 1/8!
+        {0x1.71de3a0000000p-19f, 0x1.55b1cc0000000p-45f}, // 1/9!
+        {0x1.27e4fc0000000p-22f, -0x1.10ec140000000p-47f}, // 1/10!
+        {0x1.ae64560000000p-26f, 0x1.fd51380000000p-52f}, // 1/11!
+        {0x1.1eed8e0000000p-29f, 0x1.ff1b140000000p-54f}, // 1/12!
+    };
+    Gate5Df e = kInvFact[11];
+#pragma unroll
+    for (int i = 10; i >= 0; --i) e = g5_df_add(g5_df_mul(e, r), kInvFact[i]);
+    e = g5_df_add_f(g5_df_mul(e, r), 1.0f);
+    return sycl::ldexp(e.hi, int(k));
+}
+inline float gate5_div_f32(float a, float b) {
+    const float q = a / b;
+    const uint32_t u = sycl::bit_cast<uint32_t>(q);
+    float best = q;
+    Gate5Df best_r = g5_rem_exact(a, b, q);
+    for (int s = -3; s <= 3; ++s) {
+        const uint32_t v = u + uint32_t(s);
+        if (s == 0 || (v & 0x7f800000u) == 0x7f800000u) continue;
+        const float c = sycl::bit_cast<float>(v);
+        const Gate5Df r = g5_rem_exact(a, b, c);
+        if (g5_abs_df_less(r, best_r) || (g5_abs_df_eq(r, best_r) && (v & 1u) == 0u)) best = c, best_r = r;
+    }
+    return best;
+}
+inline float gate5_sigmoid_f32(float x) {
+    if ((sycl::bit_cast<uint32_t>(x) & 0x7fffffffu) > 0x7f800000u) return x;
+    const float t = 1.0f + gate5_exp_f32(-x);
+    if ((sycl::bit_cast<uint32_t>(t) & 0x7f800000u) == 0x7f800000u) return 0.0f;
+    return gate5_div_f32(1.0f, t);
+}
+template <int PER>
+void route_gate5_launch_f32(const float* logits, int n_expert, int n_used, int rows, float in_scale, const float* bias,
+                            const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream) {
+    const unsigned wg = unsigned((size_t(rows) * WARP + 255) / 256);
+    q(stream).parallel_for(grid(wg, 1, 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 {
+        const int row = int(it.get_global_id(2)) / WARP, lane = int(it.get_global_id(2)) % WARP;
+        if (row >= rows) return;
+        const float* lg = logits + size_t(row) * n_expert;
+        const float ninf = -std::numeric_limits<float>::infinity();
+        float p[PER], pick[PER];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int e = lane + k * WARP;
+            if (e < n_expert) {
+                const float x = lg[e] * in_scale;
+                p[k] = gate5_sigmoid_f32(x);
+                pick[k] = p[k] + (bias ? bias[e] : 0.0f);
+                const uint32_t u = sycl::bit_cast<uint32_t>(pick[k]);
+                if ((u & 0x7fffffffu) > 0x7f800000u || u == 0xff800000u) pick[k] = -FLT_MAX, p[k] = 0.0f;
+            } else {
+                p[k] = ninf, pick[k] = ninf;
+            }
+        }
+        float sum = 0.0f, mine = 0.0f;
+        int my_id = 0;
+        for (int j = 0; j < n_used; ++j) {
+            float best = ninf;
+            int at = n_expert;
+#pragma unroll
+            for (int k = 0; k < PER; ++k)
+                if (pick[k] > best) best = pick[k], at = lane + k * WARP;
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) {
+                const float b = shfl_xor(best, o);
+                const int a = shfl_xor(at, o);
+                if (b > best || (b == best && a < at)) best = b, at = a;
+            }
+            if (at >= n_expert) at = j < n_expert ? j : 0;
+            float pw = 0.0f;
+#pragma unroll
+            for (int k = 0; k < PER; ++k)
+                if (lane + k * WARP == at) pw = p[k], pick[k] = ninf;
+            pw = shfl(pw, at % WARP);
+            if ((sycl::bit_cast<uint32_t>(pw) & 0x7f800000u) == 0x7f800000u) pw = 0.0f;
+            sum += pw;
+            if (lane == j) mine = pw, my_id = at;
+        }
+        if (lane >= n_used) return;
+        float v = mine;
+        if (norm) v = gate5_div_f32(v, sum + 1e-20f);
+        if (escale) v *= escale[my_id];
+        if (w_scale != 0.0f) v *= w_scale;
+        ids[size_t(row) * n_used + lane] = my_id;
+        w[size_t(row) * n_used + lane] = v;
+    });
+}
+}  // namespace
+
 void route_rows_gate5(const float* logits, int n_expert, int n_used, int rows, float in_scale, const float* bias,
                       const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream) {
-    if (n_expert <= 2 * WARP) route_gate5_launch<2>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
-    else if (n_expert <= 4 * WARP) route_gate5_launch<4>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
-    else if (n_expert <= 8 * WARP) route_gate5_launch<8>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
-    else route_gate5_launch<16>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+    if (q(stream).q.get_device().has(sycl::aspect::fp64)) {
+        if (n_expert <= 2 * WARP) route_gate5_launch<2>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+        else if (n_expert <= 4 * WARP) route_gate5_launch<4>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+        else if (n_expert <= 8 * WARP) route_gate5_launch<8>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+        else route_gate5_launch<16>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+    } else {
+        if (n_expert <= 2 * WARP) route_gate5_launch_f32<2>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+        else if (n_expert <= 4 * WARP) route_gate5_launch_f32<4>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+        else if (n_expert <= 8 * WARP) route_gate5_launch_f32<8>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+        else route_gate5_launch_f32<16>(logits, n_expert, n_used, rows, in_scale, bias, escale, norm, w_scale, ids, w, stream);
+    }
 }
 
 }  // namespace strata::poly
