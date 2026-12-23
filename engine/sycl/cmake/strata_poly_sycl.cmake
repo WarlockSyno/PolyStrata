@@ -37,10 +37,13 @@ target_include_directories(strata_spec PUBLIC ${STRATA_ROOT}/include)
 set(_poly_sycl_flags -fsycl -fsycl-device-code-split=per_kernel)
 if(STRATA_POLY_SYCL_AOT)
   list(APPEND _poly_sycl_flags -fsycl-targets=spir64_gen,spir64)
-  set(_poly_sycl_link -fsycl -fsycl-device-code-split=per_kernel -fsycl-targets=spir64_gen,spir64 "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${STRATA_POLY_SYCL_AOT}\"")
+  set(_poly_sycl_link -fsycl -fsycl-device-code-split=per_kernel -fsycl-targets=spir64_gen,spir64 "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${STRATA_POLY_SYCL_AOT} -options -ze-opt-greater-than-4GB-buffer-required\"")
 else()
   set(_poly_sycl_link -fsycl -fsycl-device-code-split=per_kernel)
 endif()
+# Keep SYCL kernels on 64-bit (stateless) addressing so buffers >4 GiB (e.g. Arc A750 expert caches) never wrap
+# byte offsets mod 2^32 in IGC (mirrors STRATA_SYCL_JIT_STATELESS in engine/sycl/CMakeLists.txt).
+list(APPEND _poly_sycl_link "-Xsycl-target-backend=spir64" "-ze-opt-greater-than-4GB-buffer-required")
 # the SPIR-V extensions of the Xe built-ins some kernels take (2D block loads, dpas with registers, dp4a)
 list(APPEND _poly_sycl_link "SHELL:-Xspirv-translator -spirv-ext=+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate,+SPV_KHR_integer_dot_product")
 
