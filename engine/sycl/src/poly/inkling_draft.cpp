@@ -353,34 +353,41 @@ inline float scr_dot(const uint8_t* w, const QB* x, int nb, int lane) {
     }
     return warp_sum(s);
 }
-inline float scr_dot_k(const uint8_t* w, const QB* x, int nb, int lane, bool k5) {
+// K5 is a template parameter (as in CUDA's separate scr_dot_q5k / scr_dot_q4k) and the sub-block loop uses a
+// uniform trip count with a guarded tail: on Alchemist/DG2 (driver 1.18.40734), IGC's loop unroller miscompiled the
+// divergent Q5_K loop `for (int g = lane; g < nb; g += 32)` (nb = 72) and dropped all contributions from lanes >= 8.
+template <bool K5>
+inline float scr_dot_k(const uint8_t* w, const QB* x, int nb, int lane) {
     float s = 0.0f;
-    const size_t bb = k5 ? 176u : 144u;
-    for (int g = lane; g < nb; g += 32) {
-        const int blk_idx = g >> 3, sb = g & 7;
-        const uint8_t* blk = w + (size_t) blk_idx * bb;
-        const float d = ld_half(blk), dmin = ld_half(blk + 2);
-        uint8_t s0, m0;
-        scr_k4_sc(sb, blk + 4, s0, m0);
-        const float dl = d * (float) s0, ml = dmin * (float) m0;
-        const uint8_t* qh = blk + 16;
-        const uint8_t* qs = blk + (k5 ? 48 : 16) + 32 * (sb >> 1);
-        const uint8_t ul = (uint8_t) (1u << sb);
-        const int shift = (sb & 1) ? 4 : 0;
-        const int* xq = (const int*) x[g].qs;
-        int sumi = 0;
+    constexpr size_t bb = K5 ? 176u : 144u;
+    for (int base = 0; base < nb; base += 32) {
+        const int g = base + lane;
+        if (g < nb) {
+            const int blk_idx = g >> 3, sb = g & 7;
+            const uint8_t* blk = w + (size_t) blk_idx * bb;
+            const float d = ld_half(blk), dmin = ld_half(blk + 2);
+            uint8_t s0, m0;
+            scr_k4_sc(sb, blk + 4, s0, m0);
+            const float dl = d * (float) s0, ml = dmin * (float) m0;
+            const uint8_t* qh = blk + 16;
+            const uint8_t* qs = blk + (K5 ? 48 : 16) + 32 * (sb >> 1);
+            const uint8_t ul = (uint8_t) (1u << sb);
+            const int shift = (sb & 1) ? 4 : 0;
+            const int* xq = (const int*) x[g].qs;
+            int sumi = 0;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int l0 = 4 * j;
-            int qv = 0;
+            for (int j = 0; j < 8; ++j) {
+                const int l0 = 4 * j;
+                int qv = 0;
 #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                const int v = ((qs[l0 + b] >> shift) & 0x0F) + (k5 && (qh[l0 + b] & ul) ? 16 : 0);
-                qv |= v << (8 * b);
+                for (int b = 0; b < 4; ++b) {
+                    const int v = ((qs[l0 + b] >> shift) & 0x0F) + (K5 && (qh[l0 + b] & ul) ? 16 : 0);
+                    qv |= v << (8 * b);
+                }
+                sumi = dp4a(qv, xq[j], sumi);
             }
-            sumi = dp4a(qv, xq[j], sumi);
+            s += dl * half_lo(x[g].ds) * (float) sumi - ml * half_hi(x[g].ds);
         }
-        s += dl * half_lo(x[g].ds) * (float) sumi - ml * half_hi(x[g].ds);
     }
     return warp_sum(s);
 }
@@ -805,8 +812,8 @@ void ds2_screen_topk(const float* approx, int64_t n_pad, int64_t n_tok, int rows
                 const int tok = cand[c];
                 float acc = -kInf;
                 if (tok >= 0)
-                    acc = head_type == 13u ? scr_dot_k(head + (size_t) tok * (kD2HeadBlocks / 8) * 176, xq, kD2HeadBlocks, lane, true)
-                        : head_type == 12u ? scr_dot_k(head + (size_t) tok * (kD2HeadBlocks / 8) * 144, xq, kD2HeadBlocks, lane, false)
+                    acc = head_type == 13u ? scr_dot_k<true>(head + (size_t) tok * (kD2HeadBlocks / 8) * 176, xq, kD2HeadBlocks, lane)
+                        : head_type == 12u ? scr_dot_k<false>(head + (size_t) tok * (kD2HeadBlocks / 8) * 144, xq, kD2HeadBlocks, lane)
                                            : scr_dot(head + (size_t) tok * kD2HeadBlocks * 34, xq, kD2HeadBlocks, lane);
                 if (lane == 0) ev[c] = acc;
             }
