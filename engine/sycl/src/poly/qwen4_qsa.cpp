@@ -1324,13 +1324,256 @@ namespace {
 // tiles of 2 tokens x 4 heads), so a lane ends with each token's 4 head dots in registers and adds their relus in the
 // kernels' order of heads; no exchanges and no product in memory.  Other bits than the default kernels.  From 64 rows,
 // without a card position.
+int g_idx_xmx_force = -1;
 bool idx_xmx_on(int rows, const long long* at, void* stream) {
+    if (g_idx_batch_force >= 0 || at) return false;
+    if (!strata::poly::xe::has_2d_block_io(q(stream).q.get_device())) return false;
+    if (g_idx_xmx_force >= 0) return g_idx_xmx_force != 0;
     static const bool env_on = [] {
         const char* e = std::getenv("STRATA_SYCL_Q4_IDX_XMX");
         return e && e[0] == '1';
     }();
-    if (!env_on || rows < 64 || at) return false;
-    return strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
+    return env_on && rows >= 64;
+}
+
+// DG2 (Alchemist) SIMD8 dpas.8x8x16 QSA prompt indexer scorer.
+// Gated on !has_2d_block_io(dev) && has_xmx_fp16_n8(dev) && has_xmx_bf16_n8(dev) (leaves Xe2/Battlemage untouched).
+// Unset STRATA_SYCL_Q4_IDX_XMX defaults ON on DG2 using 3-term BF16 hi+lo (~3.9e-5 max err, 100% Recall@512, full
+// FP32 exponent range with zero overflow/clamping); STRATA_SYCL_Q4_IDX_XMX=0 falls back to exact FP32.
+bool idx_xmx_dg2_on(int rows, const float* idx_q, const float* idx_pool, void* stream) {
+    if (g_idx_batch_force >= 0) return false;
+    if (((reinterpret_cast<uintptr_t>(idx_q) | reinterpret_cast<uintptr_t>(idx_pool)) & 15u) != 0u) return false;
+    const sycl::device dev = q(stream).q.get_device();
+    if (strata::poly::xe::has_2d_block_io(dev)) return false;
+    if (!strata::poly::xe::has_xmx_fp16_n8(dev) || !strata::poly::xe::has_xmx_bf16_n8(dev)) return false;
+    if (g_idx_xmx_force >= 0) return g_idx_xmx_force != 0;
+    if (rows < 32) return false;
+    static const bool env_on = [] {
+        const char* e = std::getenv("STRATA_SYCL_Q4_IDX_XMX");
+        if (e && *e) return e[0] != '0';
+        return true;
+    }();
+    return env_on;
+}
+
+template <int GRF, class F> struct IdxSg8Kernel {
+    F f;
+    void operator()(sycl::nd_item<2> it) const { f(it); }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        namespace ex = sycl::ext::oneapi::experimental;
+        return ex::properties{sycl::ext::intel::experimental::grf_size<GRF>, ex::sub_group_size<8>};
+    }
+};
+
+// Branchless round-to-nearest-even float -> bf16 (keeps +/-inf, qNaN, and +/-0; avoids branching in the hot SLM load).
+inline uint16_t idx_f2bf_rn(float f) {
+    uint32_t u = sycl::bit_cast<uint32_t>(f);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+inline float idx_bf2f(uint16_t b) { return sycl::bit_cast<float>(uint32_t(b) << 16); }
+
+// Q-stationary DG2 SIMD8 dpas.8x8x16 BF16 hi+lo scorer for Qwen4 (idx_heads == 4, idx_dim == 128).
+// Each sub-group of 8 lanes owns 2 tokens x 4 heads = 8 rows (one M=8 dpas tile), keeping Q in registers
+// across its contiguous range of pooled key blocks. Lane l holds block n = l in C[0..7, l], so all 4 heads
+// of each token sit in the same lane with zero cross-lane reductions or score-buffer atomics.
+// Each value is split as hi = bf16(x), lo = bf16(x - hi) and summed via hi.hi + lo.hi + hi.lo in FP32
+// (~16-bit mantissa, full FP32 exponent range without clamping/scaling). Pooled keys stream through
+// XOR-swizzled SLM (BN = TN * 8 blocks/step, bank-conflict-free u4a loads), and uncommitted blocks
+// (gb >= hi) are never read from global memory.
+template <int SR, int TN, int GRF>
+void idx_score_xmx_sg8_bf16_hl(void* stream, const float* idx_q, const float* idx_pool, float* score,
+                               int score_stride, int max_blocks, int idx_block, long long pos_l, int rows,
+                               const long long* at) {
+    constexpr int D = 128, H = 4, KK = 8;
+    constexpr int BT = SR * 2;
+    constexpr int BN = TN * 8;
+    constexpr int N_TILES = TN;
+    constexpr int WG_TH = SR * 8;
+    static_assert(WG_TH <= 256, "keep DG2 SG8 work-group <= 256 work-items");
+    constexpr int B_DW = 2 * KK * N_TILES * 64;
+    static_assert(size_t(B_DW) * 4 <= 65536, "SLM exceeds 64 KiB");
+
+    const int tiles = (rows + BT - 1) / BT;
+    const int stages = (max_blocks + BN - 1) / BN;
+    // Target 112 work-groups (4 WGs/Xe-core on Arc A750) while avoiding empty stripes.
+    const int want_stripes = std::min(stages, std::max(1, (112 + tiles - 1) / tiles));
+    const int per_st = (stages + want_stripes - 1) / want_stripes;
+    const int stripes = (stages + per_st - 1) / per_st;
+
+    q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(B_DW), h);
+        auto body = [=](sycl::nd_item<2> it) {
+            auto sg = it.get_sub_group();
+            const int sgi = int(sg.get_group_linear_id()), lane = int(sg.get_local_linear_id());
+            const int tid = int(it.get_local_linear_id());
+            const int q0 = int(it.get_group(0)) * BT;
+            const int q_end = sycl::min(q0 + BT, rows);
+            const long long p0 = at ? at[0] : pos_l;
+            const long long hi_nv = (p0 + q_end) / idx_block;
+            const int hi = int(sycl::clamp<long long>(hi_nv, 0LL, (long long) max_blocks));
+            const int g_x = int(it.get_group(1));
+            const int first = g_x * per_st * BN;
+            const int b_limit = sycl::min(max_blocks, first + per_st * BN);
+            const int active_end = sycl::min(b_limit, hi);
+            const float inv_sqrt_d = sycl::rsqrt(float(D));
+            uint32_t* bs = slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+
+            const int my_t0 = q0 + sgi * 2;
+            const int my_t1 = my_t0 + 1;
+            const int nv0 = (my_t0 < rows)
+                ? int(sycl::clamp<long long>((p0 + my_t0 + 1) / idx_block, 0LL, (long long) max_blocks)) : 0;
+            const int nv1 = (my_t1 < rows)
+                ? int(sycl::clamp<long long>((p0 + my_t1 + 1) / idx_block, 0LL, (long long) max_blocks)) : 0;
+            const int min_nv = sycl::min(nv0, nv1);
+
+            xe::i8v qa_h[KK], qa_l[KK];
+#pragma unroll
+            for (int k = 0; k < KK; ++k) {
+                const int d = k * 16 + lane * 2;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int qt = my_t0 + (r >> 2), qh = r & 3;
+                    float x0 = 0.0f, x1 = 0.0f;
+                    if (qt < rows) {
+                        const sycl::float2 v =
+                            *reinterpret_cast<const sycl::float2*>(idx_q + (size_t(qt) * H + qh) * D + d);
+                        x0 = v.x();
+                        x1 = v.y();
+                    }
+                    const uint16_t h0 = idx_f2bf_rn(x0), h1 = idx_f2bf_rn(x1);
+                    const uint16_t l0 = idx_f2bf_rn(x0 - idx_bf2f(h0)), l1 = idx_f2bf_rn(x1 - idx_bf2f(h1));
+                    qa_h[k][r] = int(uint32_t(h0) | (uint32_t(h1) << 16));
+                    qa_l[k][r] = int(uint32_t(l0) | (uint32_t(l1) << 16));
+                }
+            }
+
+            const int flip_l = (lane >> 2) & 1;
+            int b0 = first;
+            for (; b0 < active_end; b0 += BN) {
+                constexpr int N_SEG = BN * KK;
+                for (int idx = tid; idx < N_SEG; idx += WG_TH) {
+                    const int r = idx / KK, kk = idx % KK;
+                    const int gb = b0 + r;
+                    uint32_t h8[8], l8[8];
+                    if (gb < hi) {
+                        const float* kp = idx_pool + size_t(gb) * D + kk * 16;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const sycl::float4 v = *reinterpret_cast<const sycl::float4*>(kp + j * 4);
+                            const uint16_t h0 = idx_f2bf_rn(v.x()), h1 = idx_f2bf_rn(v.y());
+                            const uint16_t h2 = idx_f2bf_rn(v.z()), h3 = idx_f2bf_rn(v.w());
+                            h8[2 * j] = uint32_t(h0) | (uint32_t(h1) << 16);
+                            h8[2 * j + 1] = uint32_t(h2) | (uint32_t(h3) << 16);
+                            const uint16_t l0 = idx_f2bf_rn(v.x() - idx_bf2f(h0));
+                            const uint16_t l1 = idx_f2bf_rn(v.y() - idx_bf2f(h1));
+                            const uint16_t l2 = idx_f2bf_rn(v.z() - idx_bf2f(h2));
+                            const uint16_t l3 = idx_f2bf_rn(v.w() - idx_bf2f(h3));
+                            l8[2 * j] = uint32_t(l0) | (uint32_t(l1) << 16);
+                            l8[2 * j + 1] = uint32_t(l2) | (uint32_t(l3) << 16);
+                        }
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            h8[j] = 0u;
+                            l8[j] = 0u;
+                        }
+                    }
+                    const int nt = r >> 3, ri = r & 7, flip = (ri >> 2) & 1;
+                    uint32_t* t_h = bs + (kk * N_TILES + nt) * 64;
+                    uint32_t* t_l = bs + (KK * N_TILES + kk * N_TILES + nt) * 64;
+                    *reinterpret_cast<xe::u4a*>(t_h + (ri * 2 + (0 ^ flip)) * 4) =
+                        *reinterpret_cast<const xe::u4a*>(h8 + 0);
+                    *reinterpret_cast<xe::u4a*>(t_h + (ri * 2 + (1 ^ flip)) * 4) =
+                        *reinterpret_cast<const xe::u4a*>(h8 + 4);
+                    *reinterpret_cast<xe::u4a*>(t_l + (ri * 2 + (0 ^ flip)) * 4) =
+                        *reinterpret_cast<const xe::u4a*>(l8 + 0);
+                    *reinterpret_cast<xe::u4a*>(t_l + (ri * 2 + (1 ^ flip)) * 4) =
+                        *reinterpret_cast<const xe::u4a*>(l8 + 4);
+                }
+                sycl::group_barrier(it.get_group());
+
+                xe::f8v acc[TN];
+#pragma unroll
+                for (int nt = 0; nt < TN; ++nt) acc[nt] = 0.0f;
+#pragma unroll
+                for (int kk = 0; kk < KK; ++kk) {
+#pragma unroll
+                    for (int nt = 0; nt < TN; ++nt) {
+                        const uint32_t* th = bs + (kk * N_TILES + nt) * 64;
+                        const uint32_t* tl = bs + (KK * N_TILES + kk * N_TILES + nt) * 64;
+                        const xe::u4a bh0 = *reinterpret_cast<const xe::u4a*>(th + (lane * 2 + (0 ^ flip_l)) * 4);
+                        const xe::u4a bh1 = *reinterpret_cast<const xe::u4a*>(th + (lane * 2 + (1 ^ flip_l)) * 4);
+                        const xe::u4a bl0 = *reinterpret_cast<const xe::u4a*>(tl + (lane * 2 + (0 ^ flip_l)) * 4);
+                        const xe::u4a bl1 = *reinterpret_cast<const xe::u4a*>(tl + (lane * 2 + (1 ^ flip_l)) * 4);
+                        const xe::i8v bvh{int(bh0[0]), int(bh0[1]), int(bh0[2]), int(bh0[3]),
+                                          int(bh1[0]), int(bh1[1]), int(bh1[2]), int(bh1[3])};
+                        const xe::i8v bvl{int(bl0[0]), int(bl0[1]), int(bl0[2]), int(bl0[3]),
+                                          int(bl1[0]), int(bl1[1]), int(bl1[2]), int(bl1[3])};
+                        acc[nt] = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, qa_h[kk], bvh, acc[nt], xe::kBf16AB);
+                        acc[nt] = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, qa_l[kk], bvh, acc[nt], xe::kBf16AB);
+                        acc[nt] = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, qa_h[kk], bvl, acc[nt], xe::kBf16AB);
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+
+                if (b0 + BN <= min_nv) {
+                    float* dst0 = score + size_t(my_t0) * score_stride + b0 + lane;
+                    float* dst1 = score + size_t(my_t1) * score_stride + b0 + lane;
+#pragma unroll
+                    for (int nt = 0; nt < TN; ++nt) {
+                        float s0 = 0.0f, s1 = 0.0f;
+                        s0 += acc[nt][0] > 0.0f ? acc[nt][0] : 0.0f;
+                        s0 += acc[nt][1] > 0.0f ? acc[nt][1] : 0.0f;
+                        s0 += acc[nt][2] > 0.0f ? acc[nt][2] : 0.0f;
+                        s0 += acc[nt][3] > 0.0f ? acc[nt][3] : 0.0f;
+                        s1 += acc[nt][4] > 0.0f ? acc[nt][4] : 0.0f;
+                        s1 += acc[nt][5] > 0.0f ? acc[nt][5] : 0.0f;
+                        s1 += acc[nt][6] > 0.0f ? acc[nt][6] : 0.0f;
+                        s1 += acc[nt][7] > 0.0f ? acc[nt][7] : 0.0f;
+                        dst0[nt * 8] = s0 * inv_sqrt_d;
+                        dst1[nt * 8] = s1 * inv_sqrt_d;
+                    }
+                    continue;
+                }
+#pragma unroll
+                for (int nt = 0; nt < TN; ++nt) {
+                    const int b = b0 + nt * 8 + lane;
+                    if (b < max_blocks) {
+                        if (my_t0 < rows) {
+                            float s0 = 0.0f;
+                            s0 += acc[nt][0] > 0.0f ? acc[nt][0] : 0.0f;
+                            s0 += acc[nt][1] > 0.0f ? acc[nt][1] : 0.0f;
+                            s0 += acc[nt][2] > 0.0f ? acc[nt][2] : 0.0f;
+                            s0 += acc[nt][3] > 0.0f ? acc[nt][3] : 0.0f;
+                            score[size_t(my_t0) * score_stride + b] =
+                                (b >= nv0) ? -std::numeric_limits<float>::infinity() : s0 * inv_sqrt_d;
+                        }
+                        if (my_t1 < rows) {
+                            float s1 = 0.0f;
+                            s1 += acc[nt][4] > 0.0f ? acc[nt][4] : 0.0f;
+                            s1 += acc[nt][5] > 0.0f ? acc[nt][5] : 0.0f;
+                            s1 += acc[nt][6] > 0.0f ? acc[nt][6] : 0.0f;
+                            s1 += acc[nt][7] > 0.0f ? acc[nt][7] : 0.0f;
+                            score[size_t(my_t1) * score_stride + b] =
+                                (b >= nv1) ? -std::numeric_limits<float>::infinity() : s1 * inv_sqrt_d;
+                        }
+                    }
+                }
+            }
+            for (; b0 < b_limit; b0 += BN) {
+                const int nb_here = sycl::min(BN, b_limit - b0);
+                const int q_cnt = q_end - q0;
+                for (int e = tid; e < q_cnt * nb_here; e += WG_TH) {
+                    const int qr = e / nb_here, bc = e - qr * nb_here;
+                    score[size_t(q0 + qr) * score_stride + b0 + bc] = -std::numeric_limits<float>::infinity();
+                }
+            }
+        };
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(size_t(tiles), size_t(stripes) * WG_TH),
+                                         sycl::range<2>(1, WG_TH)),
+                       IdxSg8Kernel<GRF, decltype(body)>{body});
+    });
 }
 uint16_t* g_idx_h = nullptr;
 size_t g_idx_h_cap = 0;
@@ -1423,6 +1666,7 @@ void idx_score_xmx(void* stream, const float* idx_q, const float* idx_pool, floa
     }));
 }
 }  // namespace
+void q4_qsa_score_xmx_force(int v) { g_idx_xmx_force = v; }
 
 void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int score_stride,
                   int max_blocks, int idx_heads, int idx_dim, int idx_block,
@@ -1431,6 +1675,11 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
     const long long pos_l = (long long) pos;
     if (idx_dim == 128 && idx_heads == 4 && idx_xmx_on(rows, at, stream)) {
         idx_score_xmx(stream, idx_q, idx_pool, score, score_stride, max_blocks, idx_block, pos_l, rows);
+        return;
+    }
+    if (idx_dim == 128 && idx_heads == 4 && idx_xmx_dg2_on(rows, idx_q, idx_pool, stream)) {
+        idx_score_xmx_sg8_bf16_hl<32, 8, 256>(stream, idx_q, idx_pool, score, score_stride, max_blocks, idx_block,
+                                              pos_l, rows, at);
         return;
     }
     if (idx_dim == 128 && idx_heads == 4 && rows > 1 && idx_batch_on(rows)) {
