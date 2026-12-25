@@ -118,6 +118,17 @@ std::unordered_set<sycl::queue*>& streams() { static std::unordered_set<sycl::qu
 std::mutex& capture_mu() { static std::mutex m; return m; }
 std::unordered_map<sycl::queue*, GraphImpl*>& captures() { static std::unordered_map<sycl::queue*, GraphImpl*> c; return c; }
 
+}  // namespace
+
+// True when `stream` is currently recording a SYCL command graph (safe check before host-side q.wait()).
+bool sycl_capturing(void* stream) {
+    sycl::queue& q = q_of(reinterpret_cast<Stream>(stream));
+    std::lock_guard<std::mutex> lk(capture_mu());
+    return captures().count(&q) > 0;
+}
+
+namespace {
+
 // With capture_mu held.  An event recorded during a capture belongs to it (EventImpl::graph); when the capture ends
 // or its graph goes, the event is as never recorded, as CUDA has no use for a captured event outside its graph: a
 // later wait on it does nothing, and it points at no graph that may be gone.
