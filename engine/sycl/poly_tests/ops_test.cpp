@@ -573,6 +573,44 @@ int main() {
             for (float* p : {dq, da, db, ddt, dA, ds, dz, don, dls, dhb, dhc, dout, dw}) sycl::free(p, q);
         }
 
+    // 10. merge_attn_piece (empty piece, empty acc, normal merge)
+    {
+        const int rows = 3, nh = 2, dim = 300;
+        const size_t nrows = size_t(rows) * nh;
+        std::vector<float> ha(nrows * dim), hp(nrows * dim), haml(nrows * 2), hpml(nrows * 2);
+        for (auto& v : ha) v = nd(rng);
+        for (auto& v : hp) v = nd(rng);
+        // row 0: empty piece; row 1: empty acc; rows 2..5: general merge
+        haml = {1.0f, 2.0f, -INFINITY, 0.0f, 2.5f, 3.0f, -1.0f, 1.5f, 10.0f, 4.0f, 0.0f, 0.5f};
+        hpml = {-INFINITY, 0.0f, 1.2f, 2.5f, 2.0f, 4.0f, 3.0f, 2.0f, 9.0f, 1.0f, 0.0f, 0.0f};
+        std::vector<double> ref_o(ha.begin(), ha.end()), ref_ml(haml.begin(), haml.end());
+        for (size_t r = 0; r < nrows; ++r) {
+            const double m0 = haml[2 * r], s0 = haml[2 * r + 1];
+            const double m1 = hpml[2 * r], s1 = hpml[2 * r + 1];
+            if (s1 <= 0.0 || m1 == -INFINITY) continue;
+            if (s0 <= 0.0 || m0 == -INFINITY) {
+                for (int i = 0; i < dim; ++i) ref_o[r * dim + i] = hp[r * dim + i];
+                ref_ml[2 * r] = m1;
+                ref_ml[2 * r + 1] = s1;
+            } else {
+                const double mx = std::max(m0, m1);
+                const double w0 = s0 * std::exp(m0 - mx);
+                const double w1 = s1 * std::exp(m1 - mx);
+                const double s = w0 + w1;
+                for (int i = 0; i < dim; ++i)
+                    ref_o[r * dim + i] = (w0 * ha[r * dim + i] + w1 * hp[r * dim + i]) / s;
+                ref_ml[2 * r] = mx;
+                ref_ml[2 * r + 1] = s;
+            }
+        }
+        float *da = dev_up(q, ha), *dp = dev_up(q, hp), *daml = dev_up(q, haml), *dpml = dev_up(q, hpml);
+        merge_attn_piece(da, daml, dp, dpml, rows, nh, dim, nullptr);
+        const double eo = max_abs_diff(dev_down(q, da, ha.size()), ref_o);
+        const double eml = max_abs_diff(dev_down(q, daml, haml.size()), ref_ml);
+        report("merge_attn_piece", std::max(eo, eml) < 1e-6, std::max(eo, eml), 1e-6);
+        for (float* p : {da, dp, daml, dpml}) sycl::free(p, q);
+    }
+
     std::printf(fails ? "%d FAILED\n" : "all ops passed\n", fails);
     return fails ? 1 : 0;
 }

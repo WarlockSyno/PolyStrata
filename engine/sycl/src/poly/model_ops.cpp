@@ -517,4 +517,37 @@ void gdn_block(float* qkv, float* alpha, float* beta, const float* dt, const flo
     });
 }
 
+void merge_attn_piece(float* acc_out, float* acc_ml, const float* piece_out, const float* piece_ml, int rows,
+                      int n_head, int dim, void* stream) {
+    if (rows <= 0 || n_head <= 0 || dim <= 0) return;
+    q(stream).parallel_for(grid(size_t(rows) * size_t(n_head), 1, 1, 256), [=](sycl::nd_item<3> it) {
+        const Cu c{it};
+        const size_t row = size_t(c.bx());
+        const float m0 = acc_ml[2 * row + 0], s0 = acc_ml[2 * row + 1];
+        const float m1 = piece_ml[2 * row + 0], s1 = piece_ml[2 * row + 1];
+        if (s1 <= 0.0f || m1 == -INFINITY) return;
+        sync_block(it);
+        if (s0 <= 0.0f || m0 == -INFINITY) {
+            for (int i = c.tx(); i < dim; i += c.dx()) acc_out[row * size_t(dim) + i] = piece_out[row * size_t(dim) + i];
+            if (c.tx() == 0) {
+                acc_ml[2 * row + 0] = m1;
+                acc_ml[2 * row + 1] = s1;
+            }
+            return;
+        }
+        const float mx = sycl::fmax(m0, m1);
+        const float w0 = s0 * sycl::exp(m0 - mx);
+        const float w1 = s1 * sycl::exp(m1 - mx);
+        const float s = w0 + w1;
+        for (int i = c.tx(); i < dim; i += c.dx()) {
+            const size_t idx = row * size_t(dim) + i;
+            acc_out[idx] = s > 0.0f ? (w0 * acc_out[idx] + w1 * piece_out[idx]) / s : 0.0f;
+        }
+        if (c.tx() == 0) {
+            acc_ml[2 * row + 0] = mx;
+            acc_ml[2 * row + 1] = s;
+        }
+    });
+}
+
 }  // namespace strata::poly
