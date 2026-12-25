@@ -95,9 +95,21 @@ target_include_directories(strata_poly_sycl_engine PUBLIC ${STRATA_ROOT}/include
 target_compile_definitions(strata_poly_sycl_engine PUBLIC STRATA_VERSION="${PROJECT_VERSION}-sycl-poly")
 target_compile_options(strata_poly_sycl_engine PUBLIC -Wno-unused-parameter -Wno-deprecated-declarations)
 if(STRATA_CPU_X86)
-  target_sources(strata_poly_sycl_engine PRIVATE ${_poly_src}/poly/cpu_iq2xs_avx2.cpp)
-  set_source_files_properties(${_poly_src}/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  add_library(strata_poly_sycl_cpu_iq8 STATIC ${_poly_src}/poly/cpu_iq_avx2_8row.cpp ${_poly_src}/poly/cpu_iq2xs_avx2.cpp)
+  target_include_directories(strata_poly_sycl_cpu_iq8 PRIVATE ${STRATA_ROOT}/include)
+  target_compile_definitions(strata_poly_sycl_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8=1)
+  set_source_files_properties(${_poly_src}/poly/cpu_iq_avx2_8row.cpp ${_poly_src}/poly/cpu_iq2xs_avx2.cpp
+                              PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_property(SOURCE ${_poly_src}/poly/cpu_experts.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_POLY_HAVE_IQ2XS_AVX2=1)
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag(-mavxvnni STRATA_POLY_SYCL_HAS_MAVXVNNI)
+  if(STRATA_POLY_SYCL_HAS_MAVXVNNI)
+    target_sources(strata_poly_sycl_cpu_iq8 PRIVATE ${_poly_src}/poly/cpu_iq_avxvnni_8row.cpp)
+    target_compile_definitions(strata_poly_sycl_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8_VNNI=1)
+    set_source_files_properties(${_poly_src}/poly/cpu_iq_avxvnni_8row.cpp
+                                PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
+  endif()
+  target_link_libraries(strata_poly_sycl_engine PUBLIC strata_poly_sycl_cpu_iq8)
 endif()
 target_link_libraries(strata_poly_sycl_engine PUBLIC strata_poly_sycl_kernels strata_poly_sycl_gpu strata_spec strata_quant
                       Threads::Threads ${CMAKE_DL_LIBS})
