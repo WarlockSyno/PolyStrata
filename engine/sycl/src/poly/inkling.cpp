@@ -676,8 +676,25 @@ struct GateSet {
     int count;
 };
 
+// IGC on Alchemist/DG2 (driver 1.18.40734) lowers __spirv_ocl_tanhf differently across per-kernel split images
+// depending on whether a kernel uses sub-group operations (e.g. ink_gate_set vs ink_gate_norm_q8 / control3_gate),
+// producing 1-3 ULP differences on ~0.5% of inputs.  Avoid the builtin here so fused and unfused gates agree bit-for-bit.
+inline float ink_tanh(float x) {
+    const float ax = sycl::fabs(x);
+    if (ax < 0.0005f) return x;   // |x^3 / 3| < 4.2e-11 (< 1 ULP in float32)
+    if (ax > 10.0f) return sycl::copysign(1.0f, x);
+    if (ax < 0.5f) {   // Pade [7/6]: avoids cancellation in 1 - exp(-2|x|) near 0
+        const float x2 = x * x;
+        const float num = sycl::fma(sycl::fma(sycl::fma(1.0f, x2, 378.0f), x2, 17325.0f), x2, 135135.0f);
+        const float den = sycl::fma(sycl::fma(sycl::fma(28.0f, x2, 3150.0f), x2, 62370.0f), x2, 135135.0f);
+        return x * (num / den);
+    }
+    const float e = sycl::exp(-2.0f * ax);
+    return sycl::copysign((1.0f - e) / (1.0f + e), x);
+}
+
 inline float gate_value(float c, float msg, float gain, float forget) {
-    return c - sycl::tanh(forget) * c + sycl::tanh(gain) * msg;
+    return c - ink_tanh(forget) * c + ink_tanh(gain) * msg;
 }
 
 struct Control3 {
@@ -736,8 +753,7 @@ template <typename W> void control3_gate_rows(const Control3& c, int n, int rank
                 if (j < c.count) cv[j] = c.cur[j][roff + i];
 #pragma unroll
             for (int j = 0; j < 3; ++j)
-                if (j < c.count)
-                    c.out[j][roff + i] = cv[j] - sycl::tanh(f[j][t]) * cv[j] + sycl::tanh(g[j][t]) * c.msg[j][roff + i];
+                if (j < c.count) c.out[j][roff + i] = gate_value(cv[j], c.msg[j][roff + i], g[j][t], f[j][t]);
         }
     });
 }
@@ -771,7 +787,7 @@ template <typename W> void control3_gate(const Control3& c, int n, int rank, int
             if (j < c.count) cv[j] = c.cur[j][roff + i];
 #pragma unroll
         for (int j = 0; j < 3; ++j)
-            if (j < c.count) c.out[j][roff + i] = cv[j] - sycl::tanh(f[j]) * cv[j] + sycl::tanh(g[j]) * c.msg[j][roff + i];
+            if (j < c.count) c.out[j][roff + i] = gate_value(cv[j], c.msg[j][roff + i], g[j], f[j]);
     });
 }
 
