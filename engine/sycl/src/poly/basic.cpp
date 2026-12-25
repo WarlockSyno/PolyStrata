@@ -476,6 +476,91 @@ void store_q8_rows(const float* x, const RowCaches& caches, int n, const long lo
     });
 }
 
+namespace {
+// Q4_0: d = (signed value with max |x|, ties broken positive) / -8; q = clamp(trunc(x/d + 8.5), 0, 15).
+inline uint8_t kv_q4_quant_rz(float x) {
+    if (q8_isnan_bits(x)) return 0u;
+    return static_cast<uint8_t>(sycl::fmin(sycl::fmax(x, 0.0f), 15.0f));
+}
+inline void quantize_q4_block(const float* xr, block_q4_0* out, size_t bidx) {
+    float amax = 0.0f, mval = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const float v = xr[j];
+        if (q8_isnan_bits(v)) continue;
+        const float a = sycl::fabs(v);
+        if (a > amax || (a == amax && v > mval)) {
+            amax = a;
+            mval = v;
+        }
+    }
+    const float d = mval / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    const uint16_t d_bits = float_to_half(d);
+    uint8_t* bp = reinterpret_cast<uint8_t*>(out) + bidx * sizeof(block_q4_0);
+    bp[0] = static_cast<uint8_t>(d_bits & 0xffu);
+    bp[1] = static_cast<uint8_t>(d_bits >> 8);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const uint8_t c0 = kv_q4_quant_rz(xr[j] * id + 8.5f);
+        const uint8_t c1 = kv_q4_quant_rz(xr[j + 16] * id + 8.5f);
+        bp[2 + j] = static_cast<uint8_t>(c0 | (c1 << 4));
+    }
+}
+}  // namespace
+
+void store_q4(const float* x, block_q4_0* out, int n, int64_t pos, int rows, void* stream) {
+    if ((n & 31) != 0) throw std::invalid_argument("store_q4: n is not a multiple of 32");
+    const int nb = n >> 5;
+    const size_t all = (size_t) nb * rows;
+    if (!all) return;
+    block_q4_0* dst = out + (size_t) pos * (size_t) nb;
+    q(stream).parallel_for(sycl::range<1>(all), [=](sycl::id<1> id) {
+        const size_t gb = id[0];
+        const size_t row = gb / (size_t) nb;
+        const size_t blk = gb % (size_t) nb;
+        quantize_q4_block(x + row * (size_t) n + blk * 32, dst, gb);
+    });
+}
+
+void store_q4_at(const float* x, block_q4_0* out, int n, const long long* at, int rows, int ring, void* stream) {
+    if ((n & 31) != 0) throw std::invalid_argument("store_q4_at: n is not a multiple of 32");
+    const int nb = n >> 5;
+    const size_t all = (size_t) nb * rows;
+    if (!all) return;
+    q(stream).parallel_for(sycl::range<1>(all), [=](sycl::id<1> id) {
+        const size_t gb = id[0];
+        const size_t trow = gb / (size_t) nb;
+        const size_t blk = gb % (size_t) nb;
+        const long long row = ring > 0 ? (*at + (long long) trow) % ring : *at + (long long) trow;
+        quantize_q4_block(x + trow * (size_t) n + blk * 32, out, (size_t) row * (size_t) nb + blk);
+    });
+}
+
+void dequant_q4_to_q8(const block_q4_0* in, int8_t* codes, uint16_t* scales, int n, int rows, void* stream,
+                      const long long* at) {
+    if ((n & 31) != 0) throw std::invalid_argument("dequant_q4_to_q8: n is not a multiple of 32");
+    const int nb = n >> 5;
+    const size_t all = (size_t) nb * rows;
+    if (!all) return;
+    q(stream).parallel_for(sycl::range<1>(all), [=](sycl::id<1> id) {
+        const size_t gb = id[0];
+        const size_t trow = gb / (size_t) nb;
+        const size_t blk = gb % (size_t) nb;
+        const long long row = at ? (*at + (long long) trow) : (long long) trow;
+        const size_t bidx = (size_t) row * (size_t) nb + blk;
+        const uint8_t* bp = reinterpret_cast<const uint8_t*>(in) + bidx * sizeof(block_q4_0);
+        scales[bidx] = static_cast<uint16_t>(bp[0]) | static_cast<uint16_t>(static_cast<uint16_t>(bp[1]) << 8);
+        int8_t* cr = codes + (size_t) row * (size_t) n + blk * 32;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t byte = bp[2 + j];
+            cr[j]      = static_cast<int8_t>(static_cast<int>(byte & 0x0Fu) - 8);
+            cr[j + 16] = static_cast<int8_t>(static_cast<int>(byte >> 4) - 8);
+        }
+    });
+}
+
 // ---- elementwise
 
 void swiglu_clamp(const float* gate, const float* up, float* out, int n, float limit, void* stream) {

@@ -39,7 +39,6 @@ auto strata::poly::conv4_silu_seqs(float const*, strata::poly::SeqStates const&,
 auto strata::poly::coreset_mask(float*, int, int, int, float, void*) -> void { strata_poly_sycl_unported("poly::coreset_mask"); }
 auto strata::poly::count_picks(int const*, int, int, int*, void*) -> void { strata_poly_sycl_unported("poly::count_picks"); }
 auto strata::poly::dequant_int8_to_f16(signed char const*, unsigned short const*, unsigned short*, long, void*) -> void { strata_poly_sycl_unported("poly::dequant_int8_to_f16"); }
-auto strata::poly::dequant_q4_to_q8(strata::poly::block_q4_0 const*, signed char*, unsigned short*, int, int, void*, long long const*) -> void { strata_poly_sycl_unported("poly::dequant_q4_to_q8"); }
 auto strata::poly::ds_block_in(float*, float const*, int, int, strata::poly::DsPos const&, long long const*, float*, int, int*, float const*, int, float*, void*, bool) -> void { strata_poly_sycl_unported("poly::ds_block_in"); }
 auto strata::poly::ds_fold_q8(float const*, int, int, int, void*, void*) -> void { strata_poly_sycl_unported("poly::ds_fold_q8"); }
 auto strata::poly::ds_head_pick(strata::poly::DsScreen const&, void const*, void const*, float const*, int, void*, int*, strata::poly::Likeliest*, void*) -> void { strata_poly_sycl_unported("poly::ds_head_pick"); }
@@ -102,5 +101,3 @@ auto strata::poly::scale_rows(float*, long, int, int, int const*, float const*, 
 auto strata::poly::softcap(float*, unsigned long, float, void*) -> void { strata_poly_sycl_unported("poly::softcap"); }
 auto strata::poly::store_int8(float const*, signed char*, unsigned short*, int, int, long, int, void*) -> void { strata_poly_sycl_unported("poly::store_int8"); }
 auto strata::poly::store_int8_at(float const*, signed char*, unsigned short*, int, int, int, long long const*, int, void*) -> void { strata_poly_sycl_unported("poly::store_int8_at"); }
-auto strata::poly::store_q4(float const*, strata::poly::block_q4_0*, int, long, int, void*) -> void { strata_poly_sycl_unported("poly::store_q4"); }
-auto strata::poly::store_q4_at(float const*, strata::poly::block_q4_0*, int, long long const*, int, int, void*) -> void { strata_poly_sycl_unported("poly::store_q4_at"); }
