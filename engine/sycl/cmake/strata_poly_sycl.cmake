@@ -57,7 +57,7 @@ target_compile_options(strata_poly_sycl_gpu PRIVATE ${_poly_sycl_flags})
 target_link_options(strata_poly_sycl_gpu PUBLIC ${_poly_sycl_link})
 
 # the kernels strata-poly calls
-set(_poly_kernels ${_poly_dir}/src/poly/basic.cpp ${_poly_dir}/src/poly/blas.cpp ${_poly_dir}/src/poly/mmvq.cpp
+set(_poly_kernels ${_poly_dir}/src/poly/basic.cpp ${_poly_dir}/src/poly/model_ops.cpp ${_poly_dir}/src/poly/blas.cpp ${_poly_dir}/src/poly/mmvq.cpp
                   ${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/poly/inkling_attend.cpp
                   ${_poly_dir}/src/poly/inkling_draft.cpp ${_poly_dir}/src/poly/qwen4.cpp
                   ${_poly_dir}/src/poly/qwen4_qsa.cpp ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp
@@ -74,7 +74,8 @@ set_source_files_properties(${_poly_kernels} PROPERTIES COMPILE_OPTIONS "${_poly
 # a fused kernel (ink_conv_mix(), ink_moe_conv_mix(), what a whole recorded pass runs) did not give the bits of the
 # kernels it replaces, and the qk clip's scale in ink_qkv() (a token) and ink_qkv_win() (a window of guesses) differed
 # wherever the clip took effect, so a window's checked tokens were not what one token at a time computed.
-set_source_files_properties(${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/poly/inkling_attend.cpp
+set_source_files_properties(${_poly_dir}/src/poly/model_ops.cpp
+                            ${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/poly/inkling_attend.cpp
                             ${_poly_dir}/src/poly/qwen4.cpp ${_poly_dir}/src/poly/qwen4_qsa.cpp
                             ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp
                             ${_poly_dir}/src/poly/draft_head_q4.cpp ${_poly_dir}/src/poly/draft_head_screen.cpp
@@ -151,13 +152,13 @@ if(BUILD_TESTING)
   add_test(NAME poly_sycl_usage COMMAND strata-poly)   # no arguments: the usage, and the end
   set_tests_properties(poly_sycl_usage PROPERTIES PASS_REGULAR_EXPRESSION "usage: strata-poly" LABELS "sycl;poly")
   # the kernels against the host (they need the GPU)
-  foreach(t mmvq attend gdn mmq gemv q4small pattn gdn_sig qsa_score gemv_rows qsa_dec)
+  foreach(t mmvq attend gdn mmq gemv q4small pattn gdn_sig qsa_score gemv_rows qsa_dec ops)
     add_executable(poly_sycl_${t}_test ${_poly_dir}/poly_tests/${t}_test.cpp)
     target_compile_options(poly_sycl_${t}_test PRIVATE ${_poly_sycl_flags})
     target_include_directories(poly_sycl_${t}_test PRIVATE ${STRATA_ROOT}/include ${_poly_src})
     target_link_libraries(poly_sycl_${t}_test PRIVATE strata_poly_sycl_kernels strata_poly_sycl_gpu strata_quant)
     add_test(NAME poly_sycl_${t} COMMAND poly_sycl_${t}_test)
-    set_tests_properties(poly_sycl_${t} PROPERTIES LABELS "sycl;gpu;poly" RESOURCE_LOCK sycl_gpu)
+    set_tests_properties(poly_sycl_${t} PROPERTIES LABELS "sycl;gpu;poly" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77)
   endforeach()
   # the DFlash2 drafter's XMX attention: both query tiles a work-group = a tile a work-group, bitwise
   add_executable(poly_sycl_df2_attn_test ${_poly_dir}/poly_tests/df2_attn_test.cpp)
