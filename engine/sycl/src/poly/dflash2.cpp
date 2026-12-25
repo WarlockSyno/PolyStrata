@@ -98,7 +98,9 @@ constexpr int kHd = 128;
 [[maybe_unused]] constexpr int kAttnChunk = 64;     // 64 keys/CTA -> 33 chunks for 2048 window; saturates 114+ SMs even at NKV=2
 constexpr int kMaxAttnChunks = 33; // ceil((2047 + 8) / 64) = 33
 constexpr int kTopBlocks = 64;
-[[maybe_unused]] constexpr int kMaxTopBlocks = 256; // max partial top-k blocks (64 standard, up to 256 fused Q4 head top-k)
+// max partial top-k blocks (64 standard, up to 448 fused Q4 head top-k so Arc A750's 448 EUs saturate while
+// topk_merge's SLM stays at 448 * 16 * 8 B + 96 B = 56.1 KiB <= 64 KiB)
+[[maybe_unused]] constexpr int kMaxTopBlocks = 448;
 constexpr int kTopK = 16;
 constexpr int kTopChunkMax = 8192; // supports up to 64 * 8192 = 524,288 vocab
 

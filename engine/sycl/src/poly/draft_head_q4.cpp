@@ -9,6 +9,7 @@
 // scratch is the one draft_head_q4.cuh's header describes.  launch_pdl is a plain launch here, pdl_wait/trigger none.
 // q4_draft_head_indexed_gemv is in src/poly/qwen4.cu, not draft_head_q4.cuh, and is not translated here.
 #include "dev.hpp"
+#include "xe.hpp"
 
 #include "poly/draft_head_q4.hpp"
 #include "strata/poly/kernels.hpp"
@@ -29,6 +30,19 @@ constexpr float kInf = std::numeric_limits<float>::infinity();
 
 template <class T> using Local = sycl::local_accessor<T, 1>;
 template <class T> inline T* lptr(const Local<T>& a) { return a.template get_multi_ptr<sycl::access::decorated::no>().get(); }
+
+template <class F> struct Dhq4Grf256Sg32 {
+    F f;
+    void operator()(sycl::nd_item<3> it) const { f(it); }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        namespace ex = sycl::ext::oneapi::experimental;
+        return ex::properties{sycl::ext::intel::experimental::grf_size<256>, ex::sub_group_size<32>};
+    }
+};
+
+inline bool dhq4_is_alchemist(void* stream) {
+    return xe::detect_intel_gen(strata::gpu::sycl_queue(stream).get_device()) == xe_caps::IntelGpuGen::Alchemist;
+}
 
 inline size_t dhq4_align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
@@ -369,7 +383,7 @@ void dhq4_gemv_k2048_c1(const U4* codes_u4, const uint16_t* scales, const int32_
 
 // dhq4_gemv_nc_kernel<NC>: NC in 1..8 columns, any n_in % 32 == 0, K in tiles of 64 blocks staged in local memory as
 // s_xq[NC][8][64]; 8 sub-groups a work-group, 4 rows a sub-group.
-template <int NC>
+template <int NC, int kRowsPerWarp = 4, bool kGrf256 = false>
 void dhq4_gemv_nc(const U4* codes_u4, const uint16_t* scales, const int32_t* xq_i32, const float* xd,
                   const int32_t* xsum_neg8, int n_in, int64_t n_rows, float scale, float* y, unsigned blocks,
                   void* stream) {
@@ -378,8 +392,7 @@ void dhq4_gemv_nc(const U4* codes_u4, const uint16_t* scales, const int32_t* xq_
         Local<int32_t> l_xq(sycl::range<1>(NC * 8 * kTileBlks), h);
         Local<float> l_xd(sycl::range<1>(NC * kTileBlks), h);
         Local<int32_t> l_xs(sycl::range<1>(NC * kTileBlks), h);
-        h.parallel_for(grid(blocks, 1, 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 {
-            constexpr int kRowsPerWarp = 4;
+        auto body = [=](sycl::nd_item<3> it) {
             int32_t* s_xq = lptr(l_xq);   // [c][w][tb]
             float* s_xd = lptr(l_xd);     // [c][tb]
             int32_t* s_xs = lptr(l_xs);   // [c][tb]
@@ -465,14 +478,19 @@ void dhq4_gemv_nc(const U4* codes_u4, const uint16_t* scales, const int32_t* xq_
                     }
                 }
             }
-        });
+        };
+        if constexpr (kGrf256) {
+            h.parallel_for(grid(blocks, 1, 1, 256), Dhq4Grf256Sg32<decltype(body)>{body});
+        } else {
+            h.parallel_for(grid(blocks, 1, 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 { body(it); });
+        }
     });
 }
 
 // dhq4_gemv_topk_nc_kernel<NC>: NC in 1..8 columns, n_in <= 2048.  Each sub-group keeps a descending top-16 a column
 // in lanes 0..15; the 8 sub-groups then merge in local memory, one sub-group a column writing
 // cval[c][group][0..15] and cidx[c][group][0..15].  CUDA's union of the two staging areas is two arrays here.
-template <int NC>
+template <int NC, bool kGrf256 = false>
 void dhq4_gemv_topk_nc(const U4* codes_u4, const uint16_t* scales, const int32_t* xq_i32, const float* xd,
                        const int32_t* xsum_neg8, int n_in, int64_t n_rows, int n_blocks, float scale, float* cval,
                        int32_t* cidx, void* stream) {
@@ -483,7 +501,7 @@ void dhq4_gemv_topk_nc(const U4* codes_u4, const uint16_t* scales, const int32_t
         Local<int32_t> l_xs(sycl::range<1>(NC * kTileBlks), h);
         Local<float> l_wv(sycl::range<1>(NC * 8 * 16), h);
         Local<int32_t> l_wi(sycl::range<1>(NC * 8 * 16), h);
-        h.parallel_for(grid((unsigned) n_blocks, 1, 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 {
+        auto body = [=](sycl::nd_item<3> it) {
             int32_t* s_xq = lptr(l_xq);   // [c][w][tb]
             float* s_xd = lptr(l_xd);     // [c][tb]
             int32_t* s_xs = lptr(l_xs);   // [c][tb]
@@ -626,7 +644,12 @@ void dhq4_gemv_topk_nc(const U4* codes_u4, const uint16_t* scales, const int32_t
                     if (lane == bwho && head < 16) ++head;
                 }
             }
-        });
+        };
+        if constexpr (kGrf256) {
+            h.parallel_for(grid((unsigned) n_blocks, 1, 1, 256), Dhq4Grf256Sg32<decltype(body)>{body});
+        } else {
+            h.parallel_for(grid((unsigned) n_blocks, 1, 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 { body(it); });
+        }
     });
 }
 
@@ -737,10 +760,23 @@ void q4_draft_head_gemv(const void* q4_head, const float* x, void* act_buf, floa
 
         dhq4_quant_act(x_sub, n_in, xq, xd, xs, nc, stream);
 
+        const bool dg2 = dhq4_is_alchemist(stream);
         const unsigned blocks = (unsigned) ((n_rows + 31) / 32);
+        const unsigned blocks_r1 = (unsigned) ((n_rows + 7) / 8);
         const int32_t* xq_i32 = reinterpret_cast<const int32_t*>(xq);
         if (nc == 1 && n_in == 2048) {
             dhq4_gemv_k2048_c1(codes_u4, scales, xq_i32, xd, xs, n_rows, scale, y_sub, blocks, stream);
+        } else if (dg2) {
+            switch (nc) {
+            case 1: dhq4_gemv_nc<1, 4, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub, blocks, stream); break;
+            case 2: dhq4_gemv_nc<2, 4, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub, blocks, stream); break;
+            case 3: dhq4_gemv_nc<3, 4, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub, blocks, stream); break;
+            case 4: dhq4_gemv_nc<4, 1, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub, blocks_r1, stream); break;
+            case 5: dhq4_gemv_nc<5, 1, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub, blocks_r1, stream); break;
+            case 6: dhq4_gemv_nc<6, 1, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub, blocks_r1, stream); break;
+            case 7: dhq4_gemv_nc<7, 1, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub, blocks_r1, stream); break;
+            default: dhq4_gemv_nc<8, 1, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub, blocks_r1, stream); break;
+            }
         } else {
             switch (nc) {
             case 1: dhq4_gemv_nc<1>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub, blocks, stream); break;
@@ -778,6 +814,19 @@ void q4_draft_head_gemv_topk(const void* q4_head, const float* x, void* act_buf,
     dhq4_quant_act(x, n_in, xq, xd, xs, ncols, stream);
 
     const int32_t* xq_i32 = reinterpret_cast<const int32_t*>(xq);
+    if (dhq4_is_alchemist(stream)) {
+        switch (ncols) {
+        case 1: dhq4_gemv_topk_nc<1, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx, stream); break;
+        case 2: dhq4_gemv_topk_nc<2, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx, stream); break;
+        case 3: dhq4_gemv_topk_nc<3, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx, stream); break;
+        case 4: dhq4_gemv_topk_nc<4, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx, stream); break;
+        case 5: dhq4_gemv_topk_nc<5, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx, stream); break;
+        case 6: dhq4_gemv_topk_nc<6, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx, stream); break;
+        case 7: dhq4_gemv_topk_nc<7, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx, stream); break;
+        default: dhq4_gemv_topk_nc<8, true>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx, stream); break;
+        }
+        return;
+    }
     switch (ncols) {
     case 1: dhq4_gemv_topk_nc<1>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx, stream); break;
     case 2: dhq4_gemv_topk_nc<2>(codes_u4, scales, xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx, stream); break;

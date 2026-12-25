@@ -8,6 +8,7 @@
 // compute units (CUDA: SMs times occupancy); each tile's candidates do not depend on which work-group scores it.
 // PDL waits and triggers are no-ops on SYCL.  The candidates, the order of ties and the Philox "MTPQ" draw are CUDA's.
 #include "dev.hpp"
+#include "xe.hpp"
 
 #include "poly/draft_head_screen.hpp"
 
@@ -53,6 +54,19 @@ static_assert(sizeof(U4) == 16 && sizeof(F2) == 8);
 
 template <class T> using Local = sycl::local_accessor<T, 1>;
 template <class T> inline T* lptr(const Local<T>& a) { return a.template get_multi_ptr<sycl::access::decorated::no>().get(); }
+
+template <class F> struct ScreenGrf256Sg32 {
+    F f;
+    void operator()(sycl::nd_item<3> it) const { f(it); }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        namespace ex = sycl::ext::oneapi::experimental;
+        return ex::properties{sycl::ext::intel::experimental::grf_size<256>, ex::sub_group_size<32>};
+    }
+};
+
+inline bool screen_is_alchemist(sycl::queue& qq) {
+    return xe::detect_intel_gen(qq.get_device()) == xe_caps::IntelGpuGen::Alchemist;
+}
 
 inline int64_t screen_tiles(int64_t n_rows) { return (n_rows + 31) / 32; }
 constexpr int screen_nw4(int n_in) { return n_in / 64; }
@@ -602,6 +616,111 @@ void screen_score_cols_launch(sycl::queue& qq, unsigned grid_x, const U4* wq, co
     });
 }
 
+// Alchemist (DG2) variant: streams one NW step at a time and requests GRF256/SG32 so the compiler avoids
+// spilling U4 w[NW]/wn[NW] + uint32_t s[NW]/sn[NW] + float acc[kCols] to scratch memory. Bit-exact vs above.
+template <int N_IN, int G>
+void screen_score_cols_alchemist(sycl::queue& qq, unsigned grid_x, const U4* wq, const uint32_t* sc, const Q81Block* x,
+                                 int nc, int n_rows, int64_t n_tiles, float head_scale, F2* cand) {
+    constexpr int kCols = 8 * G;
+    constexpr int kNw4 = screen_nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
+    static_assert(N_IN % 256 == 0 && NB <= 96, "rows of whole uint4 quarters, NB <= 96");
+    qq.submit([&](sycl::handler& hd) {
+        Local<float> lmem(sycl::range<1>(2 * NB * kCols + 4 * kCols * 32), hd);
+        auto body = [=](sycl::nd_item<3> it) {
+            const Cu cu{it};
+            float* xs = lptr(lmem);
+            float* xdd = xs + NB * kCols;
+            float* red = xdd + NB * kCols;
+            auto XS = [&](int b, int c) -> float& { return xs[b * kCols + c]; };
+            auto XDD = [&](int b, int c) -> float& { return xdd[b * kCols + c]; };
+            auto RED = [&](int w, int c, int l) -> float& { return red[(w * kCols + c) * 32 + l]; };
+            const int tid = cu.tx(), warp = tid >> 5, lane = tid & 31;
+            const int gridx = cu.gx();
+            const float ninf = ninf_f();
+            auto sg = it.get_sub_group();
+
+            for (int i = tid; i < nc * NB; i += 128) {
+                const int c = i / NB, b = i % NB;
+                const int* q = reinterpret_cast<const int*>(x[(size_t) c * NB + b].qs);
+                int sum = 0;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) sum += dot4(0x01010101, q[k]);
+                const float d8 = half_to_float(x[(size_t) c * NB + b].d);
+                XDD(b, c) = d8;
+                XS(b, c) = d8 * (float) sum;
+            }
+            for (int i = tid + nc * NB; i < kCols * NB; i += 128) {
+                const int c = i / NB, b = i % NB;
+                XDD(b, c) = 0.0f;
+                XS(b, c) = 0.0f;
+            }
+            sync_block(it);
+
+            for (int tile = cu.bx(); tile < n_tiles; tile += gridx) {
+                float acc[kCols];
+#pragma unroll
+                for (int c = 0; c < kCols; ++c) acc[c] = 0.0f;
+                const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+                for (int j = 0; j < NW; ++j) {
+                    const U4 wj = wq[base + (size_t) j * 32];
+                    const uint32_t sj = sc[base + (size_t) j * 32];
+                    const int w4 = warp * NW + j;
+                    const uint32_t ww[4] = {wj.x, wj.y, wj.z, wj.w};
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int g = 2 * w4 + h;
+                        const float sgs = half_to_float((uint16_t) (h ? (sj >> 16) : (sj & 0xffffu)));
+                        const uint32_t v0 = ww[2 * h + 0];
+                        const uint32_t v1 = ww[2 * h + 1];
+                        const int a0 = (int) (v0 & 0x03030303u);
+                        const int a1 = (int) ((v0 >> 2) & 0x03030303u);
+                        const int a2 = (int) ((v0 >> 4) & 0x03030303u);
+                        const int a3 = (int) ((v0 >> 6) & 0x03030303u);
+                        const int a4 = (int) (v1 & 0x03030303u);
+                        const int a5 = (int) ((v1 >> 2) & 0x03030303u);
+                        const int a6 = (int) ((v1 >> 4) & 0x03030303u);
+                        const int a7 = (int) ((v1 >> 6) & 0x03030303u);
+                        for (int c = 0; c < nc; ++c) {
+                            const int* q = reinterpret_cast<const int*>(x[(size_t) c * NB + g].qs);
+                            int P = 0;
+                            P += dot4(a0, q[0]);
+                            P += dot4(a1, q[1]);
+                            P += dot4(a2, q[2]);
+                            P += dot4(a3, q[3]);
+                            P += dot4(a4, q[4]);
+                            P += dot4(a5, q[5]);
+                            P += dot4(a6, q[6]);
+                            P += dot4(a7, q[7]);
+                            acc[c] += sgs * (XDD(g, c) * (float) P - 1.5f * XS(g, c));
+                        }
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < kCols; ++c)
+                    if (c < nc) RED(warp, c, lane) = acc[c];
+                sync_block(it);
+                const int row = tile * 32 + lane;
+                for (int c = warp; c < nc; c += 4) {
+                    float v = (RED(0, c, lane) + RED(1, c, lane) + RED(2, c, lane) + RED(3, c, lane)) * head_scale;
+                    if (row >= n_rows || !sycl::isfinite(v)) v = ninf;
+                    F2* out = cand + ((size_t) c * (size_t) n_tiles + (size_t) tile) * kScreenTopPer;
+                    int rank = 0;
+#pragma unroll
+                    for (int j = 0; j < 32; ++j) {
+                        const float vj = sycl::select_from_group(sg, v, j);
+                        rank += (vj > v) || (vj == v && j < lane);
+                    }
+                    const int nf = sycl::reduce_over_group(sg, (v > ninf) ? 1 : 0, sycl::plus<int>());
+                    if (v > ninf && rank < kScreenTopPer) out[rank] = F2{v, i2f(row)};
+                    if (lane < kScreenTopPer && lane >= nf) out[lane] = F2{ninf, i2f(tile * 32)};
+                }
+                sync_block(it);
+            }
+        };
+        hd.parallel_for(grid(grid_x, 1, 1, 128), ScreenGrf256Sg32<decltype(body)>{body});
+    });
+}
+
 // ============================================================================
 // Multi-Column Exact Rescoring + Top-K Selection Kernel (512 work-items = 16 sub-groups a column)
 // ============================================================================
@@ -822,6 +941,91 @@ void screen_score_top1_launch(sycl::queue& qq, unsigned tiles, const U4* wq, con
     });
 }
 
+// Alchemist (DG2) variant of screen_score_top1_launch: streams NW steps with GRF256/SG32 to avoid register spills.
+template <int N_IN>
+void screen_score_top1_alchemist(sycl::queue& qq, unsigned tiles, const U4* wq, const uint32_t* sc, const Q81Block* x,
+                                 int n_rows, float head_scale, F2* cand, F2* part) {
+    constexpr int kNw4 = screen_nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
+    qq.submit([&](sycl::handler& hd) {
+        Local<int> lxi(sycl::range<1>(N_IN / 4), hd);
+        Local<float> lf(sycl::range<1>(2 * NB + 4 * 32), hd);   // xs[NB], xdd[NB], red[4][32]
+        auto body = [=](sycl::nd_item<3> it) {
+            const Cu cu{it};
+            int* xi = lptr(lxi);
+            float* xs = lptr(lf);
+            float* xdd = xs + NB;
+            float* red = xdd + NB;
+            const int tid = cu.tx(), warp = tid >> 5, lane = tid & 31;
+            const int tile = cu.bx();
+            const float ninf = ninf_f();
+            const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+
+            for (int i = tid; i < N_IN / 4; i += 128) xi[i] = reinterpret_cast<const int*>(x[i / 8].qs)[i % 8];
+            if (tid < NB) {
+                const int* q = reinterpret_cast<const int*>(x[tid].qs);
+                int sum = 0;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sum += dot4(0x01010101, q[i]);
+                const float d8 = half_to_float(x[tid].d);
+                xdd[tid] = d8;
+                xs[tid] = d8 * (float) sum;
+            }
+            sync_block(it);
+
+            float acc = 0.0f;
+            for (int j = 0; j < NW; ++j) {
+                const U4 wj = wq[base + (size_t) j * 32];
+                const uint32_t sj = sc[base + (size_t) j * 32];
+                const int w4 = warp * NW + j;
+                const uint32_t ww[4] = {wj.x, wj.y, wj.z, wj.w};
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int g = 2 * w4 + h;
+                    int P = 0;
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const uint32_t v = ww[2 * h + c];
+                        const int* x0 = &xi[g * 8 + c * 4];
+                        P += dot4((int) (v & 0x03030303u), x0[0]);
+                        P += dot4((int) ((v >> 2) & 0x03030303u), x0[1]);
+                        P += dot4((int) ((v >> 4) & 0x03030303u), x0[2]);
+                        P += dot4((int) ((v >> 6) & 0x03030303u), x0[3]);
+                    }
+                    const float sgs = half_to_float((uint16_t) (h ? (sj >> 16) : (sj & 0xffffu)));
+                    acc += sgs * (xdd[g] * (float) P - 1.5f * xs[g]);
+                }
+            }
+            red[warp * 32 + lane] = acc;
+            sync_block(it);
+            if (warp != 0) return;
+
+            const int row = tile * 32 + lane;
+            float v = (red[0 * 32 + lane] + red[1 * 32 + lane] + red[2 * 32 + lane] + red[3 * 32 + lane]) * head_scale;
+            if (row >= n_rows || !sycl::isfinite(v)) v = ninf;
+            const float m = warp_max(v);
+            const float e = v > ninf ? sycl::exp(v - m) : 0.0f;
+            const float esum = warp_sum(e);
+            if (lane == 0) part[tile] = F2{m, esum};
+            for (int k = 0; k < kScreenTop1Per; ++k) {
+                float bv = v;
+                int bi = lane;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = shfl_xor(bv, o);
+                    const int oi = shfl_xor(bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                if (lane == 0) cand[(size_t) tile * kScreenTop1Per + k] = F2{bv, i2f(tile * 32 + bi)};
+                if (lane == bi) v = ninf;
+            }
+        };
+        hd.parallel_for(grid(tiles, 1, 1, 128), ScreenGrf256Sg32<decltype(body)>{body});
+    });
+}
+
 template <int N_IN, uint32_t TYPE>
 void screen_final_top1_launch(sycl::queue& qq, const uint8_t* head, const float* x_f32, int n_tiles, const F2* cand,
                               const F2* part, float head_scale, const int32_t* vocab_dev, int32_t* out_id,
@@ -1012,6 +1216,12 @@ template <int N_IN>
 void dispatch_score_cols(sycl::queue& qq, const U4* wq, const uint32_t* sc, const Q81Block* xc, int nc, int n_rows,
                          int64_t tiles, float head_scale, F2* cc) {
     const unsigned gx = persistent_score_grid(qq, tiles);
+    if (screen_is_alchemist(qq)) {
+        if (nc <= 8) screen_score_cols_alchemist<N_IN, 1>(qq, gx, wq, sc, xc, nc, n_rows, tiles, head_scale, cc);
+        else if (nc <= 16) screen_score_cols_alchemist<N_IN, 2>(qq, gx, wq, sc, xc, nc, n_rows, tiles, head_scale, cc);
+        else screen_score_cols_alchemist<N_IN, 4>(qq, gx, wq, sc, xc, nc, n_rows, tiles, head_scale, cc);
+        return;
+    }
     if (nc <= 8) screen_score_cols_launch<N_IN, 1>(qq, gx, wq, sc, xc, nc, n_rows, tiles, head_scale, cc);
     else if (nc <= 16) screen_score_cols_launch<N_IN, 2>(qq, gx, wq, sc, xc, nc, n_rows, tiles, head_scale, cc);
     else screen_score_cols_launch<N_IN, 4>(qq, gx, wq, sc, xc, nc, n_rows, tiles, head_scale, cc);
@@ -1093,9 +1303,15 @@ void draft_head_screen_top1(const void* screen, const void* head_src, uint32_t s
     F2* part = cand + (size_t) tiles * kScreenTop1Per;
     by_width(n_in, "draft_head_screen_top1", [&](auto wc) {
         constexpr int N_IN = decltype(wc)::value;
-        screen_score_top1_launch<N_IN>(qq, (unsigned) tiles, static_cast<const U4*>(screen),
-                                       screen_scales_u32(screen, n_rows, N_IN), xq, (int) n_rows, head_scale, cand,
-                                       part);
+        if (screen_is_alchemist(qq)) {
+            screen_score_top1_alchemist<N_IN>(qq, (unsigned) tiles, static_cast<const U4*>(screen),
+                                              screen_scales_u32(screen, n_rows, N_IN), xq, (int) n_rows, head_scale,
+                                              cand, part);
+        } else {
+            screen_score_top1_launch<N_IN>(qq, (unsigned) tiles, static_cast<const U4*>(screen),
+                                           screen_scales_u32(screen, n_rows, N_IN), xq, (int) n_rows, head_scale, cand,
+                                           part);
+        }
         by_type(src_type, "draft_head_screen_top1", [&](auto tc) {
             constexpr uint32_t TYPE = decltype(tc)::value;
             screen_final_top1_launch<N_IN, TYPE>(qq, h, x_f32, tiles, cand, part, head_scale, vocab_dev, out_id,
