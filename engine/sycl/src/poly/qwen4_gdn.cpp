@@ -8,6 +8,7 @@
 // quantize_one()), as on CUDA.  Also the B6 mode of native_mmvq.hpp, which Qwen4 sets.
 #include "dev.hpp"
 #include "q4_split_view.hpp"
+#include "xe.hpp"
 
 #include "poly/qwen4_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
