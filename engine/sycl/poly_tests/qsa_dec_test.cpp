@@ -6,6 +6,7 @@
 // each row of a call bit for bit the row alone in a call of one (so guesses keep the text of no guesses).  Then times
 // both (STRATA_QSA_DEC_REPS launches, default 200).
 #include "poly/qwen4_kernels.hpp"
+#include "strata/poly/kernels.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -155,6 +156,154 @@ int main() {
         sycl::free(dq, q), sycl::free(dout, q), sycl::free(dsel, q), sycl::free(dcnt, q);
     }
     sycl::free(dk, q), sycl::free(dv, q), sycl::free(dpart, q);
+    // --- Task 7: q4_kv_append_f16_steps & q4_kv_append_f16_seqs vs CPU half reference & store_f16* ---
+    {
+        std::mt19937 kr(1234);
+        std::normal_distribution<float> nd(0.0f, 3.5f);
+        const int kv_stride = 2 * 256;
+        // 1. Contiguous + device-at
+        {
+            const int cap = 64, pos = 13, rows = 9;
+            std::vector<float> hk(size_t(rows) * kv_stride), hv(size_t(rows) * kv_stride);
+            for (auto& v : hk) v = nd(kr);
+            for (auto& v : hv) v = nd(kr);
+            const size_t pb = size_t(cap) * kv_stride;
+            auto* d_k = sycl::malloc_device<float>(hk.size(), q);
+            auto* d_v = sycl::malloc_device<float>(hv.size(), q);
+            auto* k_ref = sycl::malloc_device<uint16_t>(pb, q);
+            auto* v_ref = sycl::malloc_device<uint16_t>(pb, q);
+            auto* k_bat = sycl::malloc_device<uint16_t>(pb, q);
+            auto* v_bat = sycl::malloc_device<uint16_t>(pb, q);
+            auto* d_at = sycl::malloc_device<long long>(1, q);
+            q.memcpy(d_k, hk.data(), hk.size() * 4).wait();
+            q.memcpy(d_v, hv.data(), hv.size() * 4).wait();
+            q.memset(k_ref, 0x5A, pb * 2).wait();
+            q.memset(v_ref, 0x5A, pb * 2).wait();
+            q.memset(k_bat, 0x5A, pb * 2).wait();
+            q.memset(v_bat, 0x5A, pb * 2).wait();
+            strata::poly::store_f16(d_k, k_ref, kv_stride, pos, rows, nullptr);
+            strata::poly::store_f16(d_v, v_ref, kv_stride, pos, rows, nullptr);
+            strata::poly::q4_kv_append_f16_steps(k_bat, v_bat, d_k, d_v, kv_stride, pos, rows, 0, nullptr);
+            std::vector<uint16_t> rk(pb), rv(pb), bk(pb), bv(pb), ck(pb, 0x5A5A), cv(pb, 0x5A5A);
+            for (int t = 0; t < rows; ++t)
+                for (int d = 0; d < kv_stride; ++d) {
+                    ck[size_t(pos + t) * kv_stride + d] = sycl::bit_cast<uint16_t>(sycl::half(hk[size_t(t) * kv_stride + d]));
+                    cv[size_t(pos + t) * kv_stride + d] = sycl::bit_cast<uint16_t>(sycl::half(hv[size_t(t) * kv_stride + d]));
+                }
+            q.memcpy(rk.data(), k_ref, pb * 2).wait();
+            q.memcpy(rv.data(), v_ref, pb * 2).wait();
+            q.memcpy(bk.data(), k_bat, pb * 2).wait();
+            q.memcpy(bv.data(), v_bat, pb * 2).wait();
+            const bool ok1 = (rk == bk && rv == bv && ck == bk && cv == bv);
+            bad += !ok1;
+            std::printf("q4_kv_append_f16_steps contiguous: %s\n", ok1 ? "ok" : "FAIL");
+
+            const long long at_val = 29;
+            q.memcpy(d_at, &at_val, 8).wait();
+            q.memset(k_ref, 0x5A, pb * 2).wait();
+            q.memset(v_ref, 0x5A, pb * 2).wait();
+            q.memset(k_bat, 0x5A, pb * 2).wait();
+            q.memset(v_bat, 0x5A, pb * 2).wait();
+            strata::poly::store_f16_at(d_k, k_ref, kv_stride, d_at, rows, 0, nullptr);
+            strata::poly::store_f16_at(d_v, v_ref, kv_stride, d_at, rows, 0, nullptr);
+            strata::poly::q4_kv_append_f16_steps(k_bat, v_bat, d_k, d_v, kv_stride, 0, rows, 0, nullptr, d_at);
+            q.memcpy(rk.data(), k_ref, pb * 2).wait();
+            q.memcpy(rv.data(), v_ref, pb * 2).wait();
+            q.memcpy(bk.data(), k_bat, pb * 2).wait();
+            q.memcpy(bv.data(), v_bat, pb * 2).wait();
+            const bool ok2 = (rk == bk && rv == bv);
+            bad += !ok2;
+            std::printf("q4_kv_append_f16_steps device-at: %s\n", ok2 ? "ok" : "FAIL");
+
+            // 2. Ring wrap + host mirror
+            const int ring = 8, r_pos = 13, r_rows = 6;
+            std::vector<uint16_t> hmk(pb, 0x3333), hmv(pb, 0x3333), r_exp(size_t(ring) * kv_stride, 0x3333),
+                rv_exp(size_t(ring) * kv_stride, 0x3333);
+            auto* dm_k = sycl::malloc_host<uint16_t>(pb, q);
+            auto* dm_v = sycl::malloc_host<uint16_t>(pb, q);
+            std::fill(dm_k, dm_k + pb, uint16_t(0x3333));
+            std::fill(dm_v, dm_v + pb, uint16_t(0x3333));
+            q.memset(k_bat, 0x33, size_t(ring) * kv_stride * 2).wait();
+            q.memset(v_bat, 0x33, size_t(ring) * kv_stride * 2).wait();
+            strata::poly::q4_kv_append_f16_steps(k_bat, v_bat, d_k, d_v, kv_stride, r_pos, r_rows, ring, nullptr,
+                                                 nullptr, dm_k, dm_v);
+            q.wait();
+            for (int t = 0; t < r_rows; ++t) {
+                const int p = r_pos + t, dst_r = p % ring;
+                for (int d = 0; d < kv_stride; ++d) {
+                    const uint16_t hk16 = sycl::bit_cast<uint16_t>(sycl::half(hk[size_t(t) * kv_stride + d]));
+                    const uint16_t hv16 = sycl::bit_cast<uint16_t>(sycl::half(hv[size_t(t) * kv_stride + d]));
+                    r_exp[size_t(dst_r) * kv_stride + d] = hk16;
+                    rv_exp[size_t(dst_r) * kv_stride + d] = hv16;
+                    hmk[size_t(p) * kv_stride + d] = hk16;
+                    hmv[size_t(p) * kv_stride + d] = hv16;
+                }
+            }
+            std::vector<uint16_t> rgk(size_t(ring) * kv_stride), rgv(rgk.size());
+            q.memcpy(rgk.data(), k_bat, rgk.size() * 2).wait();
+            q.memcpy(rgv.data(), v_bat, rgv.size() * 2).wait();
+            bool ok3 = (rgk == r_exp && rgv == rv_exp);
+            for (size_t i = 0; i < pb; ++i) ok3 &= (dm_k[i] == hmk[i] && dm_v[i] == hmv[i]);
+            bad += !ok3;
+            std::printf("q4_kv_append_f16_steps ring+host: %s\n", ok3 ? "ok" : "FAIL");
+            sycl::free(dm_k, q), sycl::free(dm_v, q);
+            sycl::free(d_k, q), sycl::free(d_v, q), sycl::free(k_ref, q), sycl::free(v_ref, q),
+                sycl::free(k_bat, q), sycl::free(v_bat, q), sycl::free(d_at, q);
+        }
+        // 3. Multi-sequence q4_kv_append_f16_seqs
+        {
+            const int n_seqs = 5, n_rows = 8, seq_cap = 32;
+            const int row_seq[n_rows] = {0, 2, 2, 4, 1, 3, 4, 0};
+            const long long row_pos[n_rows] = {3, 7, 8, 19, 0, 11, 20, 4};
+            std::vector<float> hk(size_t(n_rows) * kv_stride), hv(size_t(n_rows) * kv_stride);
+            for (auto& v : hk) v = nd(kr);
+            for (auto& v : hv) v = nd(kr);
+            std::vector<long long> hat(size_t(n_rows) * 2);
+            for (int t = 0; t < n_rows; ++t) {
+                hat[2 * t] = row_pos[t];
+                hat[2 * t + 1] = 100 + t;
+            }
+            const size_t sb = size_t(seq_cap) * kv_stride;
+            auto* d_k = sycl::malloc_device<float>(hk.size(), q);
+            auto* d_v = sycl::malloc_device<float>(hv.size(), q);
+            auto* d_at = sycl::malloc_device<long long>(hat.size(), q);
+            q.memcpy(d_k, hk.data(), hk.size() * 4).wait();
+            q.memcpy(d_v, hv.data(), hv.size() * 4).wait();
+            q.memcpy(d_at, hat.data(), hat.size() * 8).wait();
+            std::vector<uint16_t*> dk_b(n_seqs), dv_b(n_seqs);
+            std::vector<std::vector<uint16_t>> exp_k(n_seqs, std::vector<uint16_t>(sb, 0x7777)),
+                exp_v(n_seqs, std::vector<uint16_t>(sb, 0x7777));
+            for (int s = 0; s < n_seqs; ++s) {
+                dk_b[s] = sycl::malloc_device<uint16_t>(sb, q);
+                dv_b[s] = sycl::malloc_device<uint16_t>(sb, q);
+                q.memset(dk_b[s], 0x77, sb * 2).wait();
+                q.memset(dv_b[s], 0x77, sb * 2).wait();
+            }
+            strata::poly::Q4KvF16Seqs seqs{};
+            for (int t = 0; t < n_rows; ++t) {
+                seqs.keys[t] = dk_b[row_seq[t]];
+                seqs.vals[t] = dv_b[row_seq[t]];
+                for (int d = 0; d < kv_stride; ++d) {
+                    exp_k[row_seq[t]][size_t(row_pos[t]) * kv_stride + d] =
+                        sycl::bit_cast<uint16_t>(sycl::half(hk[size_t(t) * kv_stride + d]));
+                    exp_v[row_seq[t]][size_t(row_pos[t]) * kv_stride + d] =
+                        sycl::bit_cast<uint16_t>(sycl::half(hv[size_t(t) * kv_stride + d]));
+                }
+            }
+            strata::poly::q4_kv_append_f16_seqs(d_k, d_v, seqs, d_at, kv_stride, n_rows, nullptr);
+            bool ok4 = true;
+            for (int s = 0; s < n_seqs; ++s) {
+                std::vector<uint16_t> gk(sb), gv(sb);
+                q.memcpy(gk.data(), dk_b[s], sb * 2).wait();
+                q.memcpy(gv.data(), dv_b[s], sb * 2).wait();
+                ok4 &= (gk == exp_k[s] && gv == exp_v[s]);
+                sycl::free(dk_b[s], q), sycl::free(dv_b[s], q);
+            }
+            bad += !ok4;
+            std::printf("q4_kv_append_f16_seqs (5 seqs, 8 rows): %s\n", ok4 ? "ok" : "FAIL");
+            sycl::free(d_k, q), sycl::free(d_v, q), sycl::free(d_at, q);
+        }
+    }
     std::printf("%s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }

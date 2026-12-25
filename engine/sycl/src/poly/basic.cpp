@@ -723,6 +723,35 @@ void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int 
     });
 }
 
+void head_norm_rope_rows(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
+                         float theta_scale, int rows, float eps, void* stream, int sections, const long long* turns) {
+    (void) sections;
+    if (rows <= 0 || heads <= 0) return;
+    with_local(stream, grid(rows * heads, 1, 1, dim >= 256 ? 256 : 128), 8, [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const float* xr = x + size_t(c.bx()) * x_stride;
+        float* yr = y + size_t(c.bx()) * dim;
+        float ss = 0.0f;
+        for (int i = c.tx(); i < dim; i += c.dx()) ss += xr[i] * xr[i];
+        ss = block_sum(ss, part, it, c.dx());
+        const float scale = 1.0f / sycl::sqrt(ss / float(dim) + eps);
+        const int tok = c.bx() / heads;
+        const float own = float(turns[size_t(tok) * 2]);
+        const int half = n_rot / 2;
+        for (int i = c.tx(); i < dim; i += c.dx()) {
+            if (i >= n_rot) {
+                yr[i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
+                continue;
+            }
+            const int j = i < half ? i : i - half;
+            const float theta = own * sycl::pow(theta_scale, float(j));
+            const float x0 = w ? xr[j] * scale * w[j] : xr[j] * scale;
+            const float x1 = w ? xr[j + half] * scale * w[j + half] : xr[j + half] * scale;
+            yr[i] = i < half ? x0 * sycl::cos(theta) - x1 * sycl::sin(theta) : x0 * sycl::sin(theta) + x1 * sycl::cos(theta);
+        }
+    });
+}
+
 // ---- sampling
 
 void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream) {
@@ -785,6 +814,48 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
             out[at] = y * sigmoid(y);
             if (snap && row < 32 && (snaps >> row & 1u)) {
                 float* m = snap + size_t(sycl::popcount(snaps & ((1u << row) - 1u))) * stride + size_t(c) * 3;
+                m[0] = s0;
+                m[1] = s1;
+                m[2] = s2;
+            }
+        }
+        st[0] = s0;
+        st[1] = s1;
+        st[2] = s2;
+    });
+}
+
+void conv4_silu_seqs(const float* x, const SeqStates& seqs, const float* w, float* out, int channels, void* stream) {
+    if (seqs.n < 1 || seqs.n > SeqStates::kMax) throw std::invalid_argument("conv4_silu_seqs: 1 to 32 sequences");
+    for (int k = 0; k < seqs.n; ++k)
+        if (seqs.snap[k] && seqs.snap_fmt != kSnapF32)
+            throw std::invalid_argument("conv4_silu_seqs: F32 snapshots only on SYCL");
+    if (channels <= 0) return;
+    size_t pitch;   // a prompt's rows may lie in q4_split_2d()'s source (q4_split_view.hpp)
+    const float* xs = q4_split_view(x, size_t(channels), &pitch);
+    const SeqStates sq = seqs;
+    q(stream).parallel_for(grid(groups(size_t(channels), 256), unsigned(sq.n), 1, 256), [=](sycl::nd_item<3> it) {
+        const Cu c{it};
+        const int ch = c.bx() * c.dx() + c.tx();
+        if (ch >= channels) return;
+        const int k = c.by();
+        const int first = pick(sq.first, k);
+        const int srows = pick(sq.rows, k);
+        float* state = pick(sq.state, k);
+        float* snap = static_cast<float*>(pick(sq.snap, k));
+        const float* wc = w + 4 * size_t(ch);
+        const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+        float* st = state + size_t(ch) * 3;
+        float s0 = st[0], s1 = st[1], s2 = st[2];
+        for (int row = 0; row < srows; ++row) {
+            const float v = xs[size_t(first + row) * pitch + ch];
+            const float y = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+            s0 = s1;
+            s1 = s2;
+            s2 = v;
+            out[size_t(first + row) * channels + ch] = y * sigmoid(y);
+            if (snap && row == 0) {
+                float* m = snap + size_t(ch) * 3;
                 m[0] = s0;
                 m[1] = s1;
                 m[2] = s2;
@@ -1449,6 +1520,149 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
     default: update(std::integral_constant<int, 8>{}); break;
     }
     // the output's norm, its weights and the gate: a work-group a token and value head
+    with_local(stream, grid(rows * n_head, 1, 1, dim), 8, [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const size_t at = size_t(c.bx()) * dim + c.tx();
+        const float o = out[at];
+        const float os = block_sum(o * o, part, it, dim);
+        const float gate = z[at];
+        out[at] = o / sycl::sqrt(os / float(dim) + norm_eps) * o_norm[c.tx()] * (gate * sigmoid(gate));
+    });
+}
+
+void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
+                   const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                   float norm_eps, void* stream) {
+    if (dim % WARP != 0 || dim <= 0 || dim > 256)
+        throw std::invalid_argument("gdn_step_seqs: a head of 32 to 256 values, in 32s");
+    if (seqs.n < 1 || seqs.n > SeqStates::kMax) throw std::invalid_argument("gdn_step_seqs: 1 to 32 sequences");
+    bool any_snap = false;
+    for (int k = 0; k < seqs.n; ++k) {
+        if (seqs.snap[k]) {
+            if (seqs.snap_fmt != kSnapF32) throw std::invalid_argument("gdn_step_seqs: F32 snapshots only on SYCL");
+            any_snap = true;
+        }
+    }
+    if (rows <= 0) return;
+    const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
+    const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);
+    with_local(stream, grid(rows * k_heads, 1, 1, dim), 8, [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const int hk = c.bx() % k_heads, j = c.tx();
+        float* x = qkv + size_t(c.bx() / k_heads) * row_n;
+        float* qp = x + size_t(hk) * dim + j;
+        float* kp = x + size_t(dim) * k_heads + size_t(hk) * dim + j;
+        const float qv = *qp, kv = *kp;
+        const float qs = block_sum(qv * qv, part, it, dim);
+        const float ks = block_sum(kv * kv, part, it, dim);
+        *qp = qv / sycl::sqrt(qs + norm_eps) * (1.0f / sycl::sqrt(float(dim)));
+        *kp = kv / sycl::sqrt(ks + norm_eps);
+    });
+    q(stream).parallel_for(sycl::range<1>(size_t(gates)), [=](sycl::id<1> id) {
+        const int at = (int) id[0], h = at % n_head;
+        const float g = alpha[at] + dt[h];
+        alpha[at] = sycl::exp((g > 20.0f ? g : sycl::log(1.0f + sycl::exp(g))) * a[h]);
+        beta[at] = sigmoid(beta[at]);
+    });
+    const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
+    const SeqStates S = seqs;
+    const float* qc = qkv;
+    const float* decay = alpha;
+    const float* share = beta;
+    const bool is_xe2 = strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
+    auto launch_seqs = [&](auto per_c) {
+        constexpr int PER = decltype(per_c)::value;
+        if (!is_xe2 && !any_snap) {
+            q(stream).parallel_for(grid(blocks, unsigned(S.n), 1, threads), [=](sycl::nd_item<3> it) STRATA_SG32 {
+                const Cu c{it};
+                const int k = c.by();
+                const int srows = pick(S.rows, k);
+                if (srows <= 0) return;
+                const size_t row0 = size_t(pick(S.first, k));
+                const size_t d_inner = size_t(dim) * n_head;
+                gdn_state_reg_nosnap<PER>(c, qc + row0 * row_n, decay + row0 * n_head, share + row0 * n_head,
+                                          pick(S.state, k), out + row0 * d_inner, dim, n_head, k_heads, srows);
+            });
+        } else {
+            q(stream).parallel_for(grid(blocks, unsigned(S.n), 1, threads), [=](sycl::nd_item<3> it) STRATA_SG32 {
+                const Cu c{it};
+                const int k = c.by();
+                const int srows = pick(S.rows, k);
+                if (srows <= 0) return;
+                const size_t row0 = size_t(pick(S.first, k));
+                const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, rn = 2 * keys + d_inner;
+                const int per_head = dim / (c.dx() / WARP);
+                const int h = c.bx() / per_head, hk = h % k_heads;
+                const int j = (c.bx() % per_head) * (c.dx() / WARP) + c.tx() / WARP;
+                const int lane = c.tx() & (WARP - 1);
+                if (j >= dim) return;
+                const size_t mine = (size_t(h) * dim + j) * dim;
+                float* s = pick(S.state, k);
+                float* snap = static_cast<float*>(pick(S.snap, k));
+                const float* qk = qc + row0 * rn;
+                const float* dc = decay + row0 * n_head;
+                const float* sh = share + row0 * n_head;
+                float* o = out + row0 * d_inner;
+                float* col = s + mine;
+                float st[PER], kn[PER], qn[PER];
+#pragma unroll
+                for (int i = 0; i < PER; ++i) st[i] = col[lane + i * WARP];
+                auto load = [&](int row, float* kq, float* qq, float& v, float& dcv, float& shv) {
+                    const float* x = qk + size_t(row) * rn;
+#pragma unroll
+                    for (int i = 0; i < PER; ++i) {
+                        qq[i] = x[size_t(hk) * dim + lane + i * WARP];
+                        kq[i] = x[keys + size_t(hk) * dim + lane + i * WARP];
+                    }
+                    v = x[2 * keys + size_t(h) * dim + j];
+                    dcv = dc[size_t(row) * n_head + h];
+                    shv = sh[size_t(row) * n_head + h];
+                };
+                float v = 0.0f, dcv = 0.0f, shv = 0.0f;
+                load(0, kn, qn, v, dcv, shv);
+                for (int row = 0; row < srows; ++row) {
+                    float kn2[PER], qn2[PER], v2 = 0.0f, dc2 = 0.0f, sh2 = 0.0f;
+                    if (row + 1 < srows) load(row + 1, kn2, qn2, v2, dc2, sh2);
+                    float sk = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < PER; ++i) sk = sycl::fma(dcv * st[i], kn[i], sk);
+                    sk = warp_sum(sk);
+                    const float d = (v - sk) * shv;
+                    float ov = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < PER; ++i) {
+                        st[i] = sycl::fma(dcv, st[i], kn[i] * d);
+                        ov = sycl::fma(st[i], qn[i], ov);
+                    }
+                    if (snap && row == 0) {
+                        float* m = snap + mine;
+#pragma unroll
+                        for (int i = 0; i < PER; ++i) m[lane + i * WARP] = st[i];
+                    }
+                    ov = warp_sum(ov);
+                    if (lane == 0) o[size_t(row) * d_inner + size_t(h) * dim + j] = ov;
+#pragma unroll
+                    for (int i = 0; i < PER; ++i) {
+                        kn[i] = kn2[i];
+                        qn[i] = qn2[i];
+                    }
+                    v = v2, dcv = dc2, shv = sh2;
+                }
+#pragma unroll
+                for (int i = 0; i < PER; ++i) col[lane + i * WARP] = st[i];
+            });
+        }
+    };
+    switch (dim / WARP) {
+    case 1: launch_seqs(std::integral_constant<int, 1>{}); break;
+    case 2: launch_seqs(std::integral_constant<int, 2>{}); break;
+    case 3: launch_seqs(std::integral_constant<int, 3>{}); break;
+    case 4: launch_seqs(std::integral_constant<int, 4>{}); break;
+    case 5: launch_seqs(std::integral_constant<int, 5>{}); break;
+    case 6: launch_seqs(std::integral_constant<int, 6>{}); break;
+    case 7: launch_seqs(std::integral_constant<int, 7>{}); break;
+    default: launch_seqs(std::integral_constant<int, 8>{}); break;
+    }
     with_local(stream, grid(rows * n_head, 1, 1, dim), 8, [=](sycl::nd_item<3> it, float* part) {
         const Cu c{it};
         const size_t at = size_t(c.bx()) * dim + c.tx();
@@ -2807,6 +3021,715 @@ size_t attend_split_floats(int chunk, int n_head, int max_rows, int dim) {
     constexpr size_t kSplitKeys = 64;
     const size_t blocks = (size_t(max_rows) + kSplitKeys - 1) / kSplitKeys;
     return size_t(chunk) * size_t(n_head) * blocks * size_t(dim + 2);
+}
+
+namespace {
+
+constexpr int ATT_SEQ_RUN = 128;
+constexpr int ATT_SEQ_MAX_RUNS = 128;
+constexpr int ATT_SEQ_CHUNK = 8;   // bounded per-launch table size (keeps kernel args <= 576 B and pick() short)
+
+inline long long att_seq_span(int keys) {
+    long long sp = ATT_SEQ_RUN;
+    while ((keys + sp - 1) / sp > ATT_SEQ_MAX_RUNS) sp *= 2;
+    return sp;
+}
+
+inline int att_seq_splits(int keys, long long span) {
+    return int(((long long) keys + span - 1) / span);
+}
+
+struct AttSeqArgsF16 {
+    const float* q[ATT_SEQ_CHUNK] = {};
+    float* out[ATT_SEQ_CHUNK] = {};
+    float* score[ATT_SEQ_CHUNK] = {};
+    const uint16_t* kc[ATT_SEQ_CHUNK] = {};
+    const uint16_t* vc[ATT_SEQ_CHUNK] = {};
+    const long long* at[ATT_SEQ_CHUNK] = {};
+    int keys[ATT_SEQ_CHUNK] = {};
+    int tokens[ATT_SEQ_CHUNK] = {};
+};
+
+struct AttSeqArgsQ8 {
+    const float* q[ATT_SEQ_CHUNK] = {};
+    float* out[ATT_SEQ_CHUNK] = {};
+    float* score[ATT_SEQ_CHUNK] = {};
+    const int8_t* kc[ATT_SEQ_CHUNK] = {};
+    const uint16_t* ks[ATT_SEQ_CHUNK] = {};
+    const int8_t* vc[ATT_SEQ_CHUNK] = {};
+    const uint16_t* vs[ATT_SEQ_CHUNK] = {};
+    const long long* at[ATT_SEQ_CHUNK] = {};
+    int keys[ATT_SEQ_CHUNK] = {};
+    int tokens[ATT_SEQ_CHUNK] = {};
+};
+
+template <class Args> inline void attend_join64_seqs(const Args& A, int m, int n_head, int most_rows, void* stream) {
+    constexpr int DIM = 64, SG16 = 16, WG_SPLITS = 16;
+    constexpr float kLog2e = 1.4426950408889634f;
+    strata::sycl_dev::q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sm(sycl::range<1>(WG_SPLITS), h);
+        sycl::local_accessor<float, 1> sl(sycl::range<1>(WG_SPLITS), h);
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(WG_SPLITS * DIM), h);
+        h.parallel_for(grid(unsigned(n_head), unsigned(most_rows), unsigned(m), WG_SPLITS * SG16),
+                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+            const Cu c{it};
+            const int hd = c.bx(), t = c.by(), k = c.bz();
+            if (t >= pick(A.tokens, k)) return;
+            const int keys = pick(A.keys, k);
+            const long long span = att_seq_span(keys);
+            const int splits = att_seq_splits(keys, span);
+            const int s = c.tx() / SG16, lane = c.tx() % SG16;
+            const size_t th = size_t(t) * n_head + hd;
+            const float* pr = pick(A.score, k) + th * splits * (DIM + 2);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            float macc = ninf, lacc = 0.0f;
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            for (int r = s; r < splits; r += WG_SPLITS) {
+                const float lr = pr[r * (DIM + 2) + 1];
+                if (lr > 0.0f) {
+                    const float mr = pr[r * (DIM + 2)];
+                    const float mn = sycl::fmax(macc, mr);
+                    const float f = sycl::native::exp2((macc - mn) * kLog2e);
+                    const float w = sycl::native::exp2((mr - mn) * kLog2e);
+                    const float* pv = pr + r * (DIM + 2) + 2 + lane * 4;
+                    lacc = sycl::fma(lacc, f, lr * w);
+                    v0 = sycl::fma(pv[0], w, v0 * f);
+                    v1 = sycl::fma(pv[1], w, v1 * f);
+                    v2 = sycl::fma(pv[2], w, v2 * f);
+                    v3 = sycl::fma(pv[3], w, v3 * f);
+                    macc = mn;
+                }
+            }
+            if (lane == 0) {
+                sm[s] = macc;
+                sl[s] = lacc;
+            }
+            sv[s * DIM + lane * 4 + 0] = v0;
+            sv[s * DIM + lane * 4 + 1] = v1;
+            sv[s * DIM + lane * 4 + 2] = v2;
+            sv[s * DIM + lane * 4 + 3] = v3;
+            sync_block(it);
+            if (s == 0) {
+                float mx = ninf;
+                for (int i = 0; i < WG_SPLITS; ++i) mx = sycl::fmax(mx, sm[i]);
+                float sum = 0.0f;
+                float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+                for (int i = 0; i < WG_SPLITS; ++i) {
+                    if (sl[i] > 0.0f) {
+                        const float w = sycl::native::exp2((sm[i] - mx) * kLog2e);
+                        sum += sl[i] * w;
+                        o0 = sycl::fma(sv[i * DIM + lane * 4 + 0], w, o0);
+                        o1 = sycl::fma(sv[i * DIM + lane * 4 + 1], w, o1);
+                        o2 = sycl::fma(sv[i * DIM + lane * 4 + 2], w, o2);
+                        o3 = sycl::fma(sv[i * DIM + lane * 4 + 3], w, o3);
+                    }
+                }
+                const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+                float* dst = pick(A.out, k) + th * DIM + lane * 4;
+                dst[0] = o0 * inv;
+                dst[1] = o1 * inv;
+                dst[2] = o2 * inv;
+                dst[3] = o3 * inv;
+            }
+        });
+    });
+}
+
+template <int HT, bool Q8, class Args>
+inline void attend_dec64_seqs(const Args& A, int m, int n_head, int kv_heads, float scale, size_t rs_arg,
+                              int most_rows, int most_splits, bool direct, void* stream) {
+    constexpr int DIM = 64, SG16 = 16;
+    constexpr float kLog2e = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    const float qscale = scale * kLog2e;
+    const size_t row_n = size_t(kv_heads) * DIM;
+    const size_t krs = rs_arg ? rs_arg : row_n, vrs = rs_arg ? rs_arg : row_n;
+    const int per = n_head / kv_heads;
+    const int chunks_per_kv = per / HT;
+    strata::sycl_dev::q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> lm(sycl::range<1>(HT * ATT_DEC64_SG * 2), h);
+        sycl::local_accessor<float, 1> lacc(sycl::range<1>(HT * ATT_DEC64_SG * DIM), h);
+        h.parallel_for(grid(unsigned(kv_heads * chunks_per_kv), unsigned(most_rows), unsigned(most_splits * m),
+                            ATT_DEC64_SG * SG16),
+                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+            const Cu c{it};
+            const auto sg = it.get_sub_group();
+            const int g_ht = c.bx(), t = c.by();
+            const int k = c.bz() / most_splits, run = c.bz() % most_splits;
+            if (t >= pick(A.tokens, k)) return;
+            const int keys = pick(A.keys, k);
+            const long long span = att_seq_span(keys);
+            const int splits = att_seq_splits(keys, span);
+            if (run >= splits) return;
+            const int g = g_ht / chunks_per_kv;
+            const int hd0 = g * per + (g_ht % chunks_per_kv) * HT;
+            const int sgi = c.tx() / SG16, lane = c.tx() % SG16;
+            const long long p = *pick(A.at, k) + t;
+            const long long r0 = (long long) run * span;
+            const long long r1 = sycl::min(p, r0 + span - 1);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            const float* qk_ptr = pick(A.q, k);
+            float qv[HT][4], acc[HT][4], mx_h[HT], l_h[HT];
+#pragma unroll
+            for (int hh = 0; hh < HT; ++hh) {
+                const float* qr = qk_ptr + (size_t(t) * n_head + hd0 + hh) * DIM + lane * 4;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    qv[hh][j] = qr[j] * qscale;
+                    acc[hh][j] = 0.0f;
+                }
+                mx_h[hh] = ninf;
+                l_h[hh] = 0.0f;
+            }
+            const size_t k_off_base = size_t(g) * DIM;
+            const uint16_t* kc_f = nullptr;
+            const uint16_t* vc_f = nullptr;
+            const int8_t* kc_q = nullptr;
+            const int8_t* vc_q = nullptr;
+            const uint16_t* ks_q = nullptr;
+            const uint16_t* vs_q = nullptr;
+            if constexpr (Q8) {
+                kc_q = pick(A.kc, k);
+                vc_q = pick(A.vc, k);
+                ks_q = pick(A.ks, k);
+                vs_q = pick(A.vs, k);
+            } else {
+                kc_f = pick(A.kc, k);
+                vc_f = pick(A.vc, k);
+            }
+            for (long long key = r0 + sgi; key <= r1; key += ATT_DEC64_SG) {
+                const size_t row = size_t(key);
+                float kv[4], vv[4];
+                if constexpr (Q8) {
+                    const uint32_t kw = reinterpret_cast<const uint32_t*>(kc_q + row * krs + k_off_base)[lane];
+                    const uint32_t vw = reinterpret_cast<const uint32_t*>(vc_q + row * vrs + k_off_base)[lane];
+                    const int sb = g * 2 + (lane >> 3);
+                    const float ks = half_to_float(kv_q8_finite_hbits(ks_q[row * (krs >> 5) + sb]));
+                    const float vs = half_to_float(kv_q8_finite_hbits(vs_q[row * (vrs >> 5) + sb]));
+                    kv[0] = float(int8_t(kw & 0xffu)) * ks;
+                    kv[1] = float(int8_t((kw >> 8) & 0xffu)) * ks;
+                    kv[2] = float(int8_t((kw >> 16) & 0xffu)) * ks;
+                    kv[3] = float(int8_t((kw >> 24) & 0xffu)) * ks;
+                    vv[0] = float(int8_t(vw & 0xffu)) * vs;
+                    vv[1] = float(int8_t((vw >> 8) & 0xffu)) * vs;
+                    vv[2] = float(int8_t((vw >> 16) & 0xffu)) * vs;
+                    vv[3] = float(int8_t((vw >> 24) & 0xffu)) * vs;
+                } else {
+                    const size_t row_off = row * row_n + k_off_base;
+                    const sycl::uint2 kw = reinterpret_cast<const sycl::uint2*>(kc_f + row_off)[lane];
+                    const sycl::uint2 vw = reinterpret_cast<const sycl::uint2*>(vc_f + row_off)[lane];
+                    kv[0] = half_to_float(uint16_t(kw.x() & 0xffffu));
+                    kv[1] = half_to_float(uint16_t(kw.x() >> 16));
+                    kv[2] = half_to_float(uint16_t(kw.y() & 0xffffu));
+                    kv[3] = half_to_float(uint16_t(kw.y() >> 16));
+                    vv[0] = half_to_float(uint16_t(vw.x() & 0xffffu));
+                    vv[1] = half_to_float(uint16_t(vw.x() >> 16));
+                    vv[2] = half_to_float(uint16_t(vw.y() & 0xffffu));
+                    vv[3] = half_to_float(uint16_t(vw.y() >> 16));
+                }
+#pragma unroll
+                for (int hh = 0; hh < HT; ++hh) {
+                    float sd = sycl::fma(qv[hh][0], kv[0],
+                                         sycl::fma(qv[hh][1], kv[1],
+                                                   sycl::fma(qv[hh][2], kv[2], qv[hh][3] * kv[3])));
+                    sd += sycl::permute_group_by_xor(sg, sd, 8);
+                    sd += sycl::permute_group_by_xor(sg, sd, 4);
+                    sd += sycl::permute_group_by_xor(sg, sd, 2);
+                    sd += sycl::permute_group_by_xor(sg, sd, 1);
+                    const float mn = sycl::fmax(mx_h[hh], sd);
+                    const float f = sycl::native::exp2(mx_h[hh] - mn);
+                    const float e = sycl::native::exp2(sd - mn);
+                    l_h[hh] = sycl::fma(l_h[hh], f, e);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[hh][j] = sycl::fma(e, vv[j], acc[hh][j] * f);
+                    mx_h[hh] = mn;
+                }
+            }
+#pragma unroll
+            for (int hh = 0; hh < HT; ++hh) {
+                if (lane == 0) {
+                    lm[(hh * ATT_DEC64_SG + sgi) * 2] = mx_h[hh];
+                    lm[(hh * ATT_DEC64_SG + sgi) * 2 + 1] = l_h[hh];
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) lacc[(hh * ATT_DEC64_SG + sgi) * DIM + lane * 4 + j] = acc[hh][j];
+            }
+            sync_block(it);
+            float* out_k = pick(A.out, k);
+            float* part_k = pick(A.score, k);
+            for (int hh = sgi; hh < HT; hh += ATT_DEC64_SG) {
+                const int hd = hd0 + hh;
+                float mx = ninf;
+                for (int s = 0; s < ATT_DEC64_SG; ++s) mx = sycl::fmax(mx, lm[(hh * ATT_DEC64_SG + s) * 2]);
+                float sum = 0.0f;
+                float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int s = 0; s < ATT_DEC64_SG; ++s) {
+                    const float ls = lm[(hh * ATT_DEC64_SG + s) * 2 + 1];
+                    if (ls > 0.0f) {
+                        const float w = sycl::native::exp2(lm[(hh * ATT_DEC64_SG + s) * 2] - mx);
+                        sum += ls * w;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            v[j] = sycl::fma(lacc[(hh * ATT_DEC64_SG + s) * DIM + lane * 4 + j], w, v[j]);
+                    }
+                }
+                const float mx_e = mx * kLn2;
+                const size_t th = size_t(t) * n_head + hd;
+                if (direct) {
+                    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+                    float* dst = out_k + th * DIM;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) dst[lane * 4 + j] = v[j] * inv;
+                } else {
+                    float* dst = part_k + (th * splits + run) * (DIM + 2) + 2;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) dst[lane * 4 + j] = v[j];
+                    if (lane == 0) {
+                        dst[-2] = mx_e;
+                        dst[-1] = sum;
+                    }
+                }
+            }
+        });
+    });
+    if (direct) return;
+    attend_join64_seqs(A, m, n_head, most_rows, stream);
+}
+
+template <class Args> inline void attend_join128_seqs(const Args& A, int m, int n_head, int most_rows, void* stream) {
+    constexpr int DIM = 128, SG32 = 32, WG_SPLITS = 16;
+    constexpr float kLog2e = 1.4426950408889634f;
+    strata::sycl_dev::q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sm(sycl::range<1>(WG_SPLITS), h);
+        sycl::local_accessor<float, 1> sl(sycl::range<1>(WG_SPLITS), h);
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(WG_SPLITS * DIM), h);
+        h.parallel_for(grid(unsigned(n_head), unsigned(most_rows), unsigned(m), WG_SPLITS * SG32),
+                       [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const Cu c{it};
+            const int hd = c.bx(), t = c.by(), k = c.bz();
+            if (t >= pick(A.tokens, k)) return;
+            const int keys = pick(A.keys, k);
+            const long long span = att_seq_span(keys);
+            const int splits = att_seq_splits(keys, span);
+            const int s = c.tx() / SG32, lane = c.tx() % SG32;
+            const size_t th = size_t(t) * n_head + hd;
+            const float* pr = pick(A.score, k) + th * splits * (DIM + 2);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            float macc = ninf, lacc = 0.0f;
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            for (int r = s; r < splits; r += WG_SPLITS) {
+                const float lr = pr[r * (DIM + 2) + 1];
+                if (lr > 0.0f) {
+                    const float mr = pr[r * (DIM + 2)];
+                    const float mn = sycl::fmax(macc, mr);
+                    const float f = sycl::native::exp2((macc - mn) * kLog2e);
+                    const float w = sycl::native::exp2((mr - mn) * kLog2e);
+                    const float* pv = pr + r * (DIM + 2) + 2 + lane * 4;
+                    lacc = sycl::fma(lacc, f, lr * w);
+                    v0 = sycl::fma(pv[0], w, v0 * f);
+                    v1 = sycl::fma(pv[1], w, v1 * f);
+                    v2 = sycl::fma(pv[2], w, v2 * f);
+                    v3 = sycl::fma(pv[3], w, v3 * f);
+                    macc = mn;
+                }
+            }
+            if (lane == 0) {
+                sm[s] = macc;
+                sl[s] = lacc;
+            }
+            sv[s * DIM + lane * 4 + 0] = v0;
+            sv[s * DIM + lane * 4 + 1] = v1;
+            sv[s * DIM + lane * 4 + 2] = v2;
+            sv[s * DIM + lane * 4 + 3] = v3;
+            sync_block(it);
+            if (s == 0) {
+                float mx = ninf;
+                for (int i = 0; i < WG_SPLITS; ++i) mx = sycl::fmax(mx, sm[i]);
+                float sum = 0.0f;
+                float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+                for (int i = 0; i < WG_SPLITS; ++i) {
+                    if (sl[i] > 0.0f) {
+                        const float w = sycl::native::exp2((sm[i] - mx) * kLog2e);
+                        sum += sl[i] * w;
+                        o0 = sycl::fma(sv[i * DIM + lane * 4 + 0], w, o0);
+                        o1 = sycl::fma(sv[i * DIM + lane * 4 + 1], w, o1);
+                        o2 = sycl::fma(sv[i * DIM + lane * 4 + 2], w, o2);
+                        o3 = sycl::fma(sv[i * DIM + lane * 4 + 3], w, o3);
+                    }
+                }
+                const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+                float* dst = pick(A.out, k) + th * DIM + lane * 4;
+                dst[0] = o0 * inv;
+                dst[1] = o1 * inv;
+                dst[2] = o2 * inv;
+                dst[3] = o3 * inv;
+            }
+        });
+    });
+}
+
+template <int HT, bool Q8, class Args>
+inline void attend_dec128_seqs(const Args& A, int m, int n_head, int kv_heads, float scale, size_t rs_arg,
+                               int most_rows, int most_splits, bool direct, void* stream) {
+    constexpr int DIM = 128, SG32 = 32;
+    constexpr float kLog2e = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    const float qscale = scale * kLog2e;
+    const size_t row_n = size_t(kv_heads) * DIM;
+    const size_t krs = rs_arg ? rs_arg : row_n, vrs = rs_arg ? rs_arg : row_n;
+    const int per = n_head / kv_heads;
+    const int chunks_per_kv = per / HT;
+    strata::sycl_dev::q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> lm(sycl::range<1>(HT * ATT_DEC128_SG * 2), h);
+        sycl::local_accessor<float, 1> lacc(sycl::range<1>(HT * ATT_DEC128_SG * DIM), h);
+        h.parallel_for(grid(unsigned(kv_heads * chunks_per_kv), unsigned(most_rows), unsigned(most_splits * m),
+                            ATT_DEC128_SG * SG32),
+                       [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const Cu c{it};
+            const auto sg = it.get_sub_group();
+            const int g_ht = c.bx(), t = c.by();
+            const int k = c.bz() / most_splits, run = c.bz() % most_splits;
+            if (t >= pick(A.tokens, k)) return;
+            const int keys = pick(A.keys, k);
+            const long long span = att_seq_span(keys);
+            const int splits = att_seq_splits(keys, span);
+            if (run >= splits) return;
+            const int g = g_ht / chunks_per_kv;
+            const int hd0 = g * per + (g_ht % chunks_per_kv) * HT;
+            const int sgi = c.tx() / SG32, lane = c.tx() % SG32;
+            const long long p = *pick(A.at, k) + t;
+            const long long r0 = (long long) run * span;
+            const long long r1 = sycl::min(p, r0 + span - 1);
+            const float ninf = -std::numeric_limits<float>::infinity();
+            const float* qk_ptr = pick(A.q, k);
+            float qv[HT][4], acc[HT][4], mx_h[HT], l_h[HT];
+#pragma unroll
+            for (int hh = 0; hh < HT; ++hh) {
+                const float* qr = qk_ptr + (size_t(t) * n_head + hd0 + hh) * DIM + lane * 4;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    qv[hh][j] = qr[j] * qscale;
+                    acc[hh][j] = 0.0f;
+                }
+                mx_h[hh] = ninf;
+                l_h[hh] = 0.0f;
+            }
+            const size_t k_off_base = size_t(g) * DIM;
+            const int sb = g * 4 + (lane >> 3);
+            const uint16_t* kc_f = nullptr;
+            const uint16_t* vc_f = nullptr;
+            const int8_t* kc_q = nullptr;
+            const int8_t* vc_q = nullptr;
+            const uint16_t* ks_q = nullptr;
+            const uint16_t* vs_q = nullptr;
+            if constexpr (Q8) {
+                kc_q = pick(A.kc, k);
+                vc_q = pick(A.vc, k);
+                ks_q = pick(A.ks, k);
+                vs_q = pick(A.vs, k);
+            } else {
+                kc_f = pick(A.kc, k);
+                vc_f = pick(A.vc, k);
+            }
+            for (long long key = r0 + sgi; key <= r1; key += ATT_DEC128_SG) {
+                const size_t row = size_t(key);
+                float kv[4], vv[4];
+                if constexpr (Q8) {
+                    const uint32_t kw = reinterpret_cast<const uint32_t*>(kc_q + row * krs + k_off_base)[lane];
+                    const uint32_t vw = reinterpret_cast<const uint32_t*>(vc_q + row * vrs + k_off_base)[lane];
+                    const float ks = half_to_float(kv_q8_finite_hbits(ks_q[row * (krs >> 5) + sb]));
+                    const float vs = half_to_float(kv_q8_finite_hbits(vs_q[row * (vrs >> 5) + sb]));
+                    kv[0] = float(int8_t(kw & 0xffu)) * ks;
+                    kv[1] = float(int8_t((kw >> 8) & 0xffu)) * ks;
+                    kv[2] = float(int8_t((kw >> 16) & 0xffu)) * ks;
+                    kv[3] = float(int8_t((kw >> 24) & 0xffu)) * ks;
+                    vv[0] = float(int8_t(vw & 0xffu)) * vs;
+                    vv[1] = float(int8_t((vw >> 8) & 0xffu)) * vs;
+                    vv[2] = float(int8_t((vw >> 16) & 0xffu)) * vs;
+                    vv[3] = float(int8_t((vw >> 24) & 0xffu)) * vs;
+                } else {
+                    const size_t row_off = row * row_n + k_off_base;
+                    const sycl::uint2 kw = reinterpret_cast<const sycl::uint2*>(kc_f + row_off)[lane];
+                    const sycl::uint2 vw = reinterpret_cast<const sycl::uint2*>(vc_f + row_off)[lane];
+                    kv[0] = half_to_float(uint16_t(kw.x() & 0xffffu));
+                    kv[1] = half_to_float(uint16_t(kw.x() >> 16));
+                    kv[2] = half_to_float(uint16_t(kw.y() & 0xffffu));
+                    kv[3] = half_to_float(uint16_t(kw.y() >> 16));
+                    vv[0] = half_to_float(uint16_t(vw.x() & 0xffffu));
+                    vv[1] = half_to_float(uint16_t(vw.x() >> 16));
+                    vv[2] = half_to_float(uint16_t(vw.y() & 0xffffu));
+                    vv[3] = half_to_float(uint16_t(vw.y() >> 16));
+                }
+#pragma unroll
+                for (int hh = 0; hh < HT; ++hh) {
+                    float sd = sycl::fma(qv[hh][0], kv[0],
+                                         sycl::fma(qv[hh][1], kv[1],
+                                                   sycl::fma(qv[hh][2], kv[2], qv[hh][3] * kv[3])));
+                    sd += sycl::permute_group_by_xor(sg, sd, 16);
+                    sd += sycl::permute_group_by_xor(sg, sd, 8);
+                    sd += sycl::permute_group_by_xor(sg, sd, 4);
+                    sd += sycl::permute_group_by_xor(sg, sd, 2);
+                    sd += sycl::permute_group_by_xor(sg, sd, 1);
+                    const float mn = sycl::fmax(mx_h[hh], sd);
+                    const float f = sycl::native::exp2(mx_h[hh] - mn);
+                    const float e = sycl::native::exp2(sd - mn);
+                    l_h[hh] = sycl::fma(l_h[hh], f, e);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[hh][j] = sycl::fma(e, vv[j], acc[hh][j] * f);
+                    mx_h[hh] = mn;
+                }
+            }
+#pragma unroll
+            for (int hh = 0; hh < HT; ++hh) {
+                if (lane == 0) {
+                    lm[(hh * ATT_DEC128_SG + sgi) * 2] = mx_h[hh];
+                    lm[(hh * ATT_DEC128_SG + sgi) * 2 + 1] = l_h[hh];
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) lacc[(hh * ATT_DEC128_SG + sgi) * DIM + lane * 4 + j] = acc[hh][j];
+            }
+            sync_block(it);
+            float* out_k = pick(A.out, k);
+            float* part_k = pick(A.score, k);
+            for (int hh = sgi; hh < HT; hh += ATT_DEC128_SG) {
+                const int hd = hd0 + hh;
+                float mx = ninf;
+                for (int s = 0; s < ATT_DEC128_SG; ++s) mx = sycl::fmax(mx, lm[(hh * ATT_DEC128_SG + s) * 2]);
+                float sum = 0.0f;
+                float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int s = 0; s < ATT_DEC128_SG; ++s) {
+                    const float ls = lm[(hh * ATT_DEC128_SG + s) * 2 + 1];
+                    if (ls > 0.0f) {
+                        const float w = sycl::native::exp2(lm[(hh * ATT_DEC128_SG + s) * 2] - mx);
+                        sum += ls * w;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            v[j] = sycl::fma(lacc[(hh * ATT_DEC128_SG + s) * DIM + lane * 4 + j], w, v[j]);
+                    }
+                }
+                const float mx_e = mx * kLn2;
+                const size_t th = size_t(t) * n_head + hd;
+                if (direct) {
+                    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+                    float* dst = out_k + th * DIM;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) dst[lane * 4 + j] = v[j] * inv;
+                } else {
+                    float* dst = part_k + (th * splits + run) * (DIM + 2) + 2;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) dst[lane * 4 + j] = v[j];
+                    if (lane == 0) {
+                        dst[-2] = mx_e;
+                        dst[-1] = sum;
+                    }
+                }
+            }
+        });
+    });
+    if (direct) return;
+    attend_join128_seqs(A, m, n_head, most_rows, stream);
+}
+
+template <int DIM, class Args>
+inline void attend_join_seqs(const Args& A, int m, int n_head, int most_rows, void* stream) {
+    strata::sycl_dev::q(stream).parallel_for(grid(unsigned(n_head), unsigned(most_rows), unsigned(m),
+                                                  DIM < 256 ? unsigned(DIM) : 256u),
+                                             [=](sycl::nd_item<3> it) {
+        const Cu c{it};
+        const int hd = c.bx(), t = c.by(), k = c.bz();
+        if (t >= pick(A.tokens, k)) return;
+        const int keys = pick(A.keys, k);
+        const long long span = att_seq_span(keys);
+        const int splits = att_seq_splits(keys, span);
+        const size_t th = size_t(t) * n_head + hd;
+        const float* pr = pick(A.score, k) + th * splits * (DIM + 2);
+        float mx = -std::numeric_limits<float>::infinity();
+        for (int r = 0; r < splits; ++r) mx = sycl::fmax(mx, pr[r * (DIM + 2)]);
+        float sum = 0.0f;
+        for (int r = 0; r < splits; ++r)
+            if (pr[r * (DIM + 2) + 1] > 0.0f) sum += pr[r * (DIM + 2) + 1] * sycl::exp(pr[r * (DIM + 2)] - mx);
+        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        float* dst = pick(A.out, k) + th * DIM;
+        for (int i = c.tx(); i < DIM; i += c.dx()) {
+            float v = 0.0f;
+            for (int r = 0; r < splits; ++r)
+                if (pr[r * (DIM + 2) + 1] > 0.0f) v += pr[r * (DIM + 2) + 2 + i] * sycl::exp(pr[r * (DIM + 2)] - mx);
+            dst[i] = v * inv;
+        }
+    });
+}
+
+template <int PER, bool Q8, class Args>
+inline void attend_generic_seqs(const Args& A, int m, int n_head, int kv_heads, float scale, size_t rs_arg,
+                                int most_rows, int most_splits, bool direct, void* stream) {
+    constexpr int DIM = PER * WARP;
+    const size_t row_n = size_t(kv_heads) * DIM;
+    const size_t krs = rs_arg ? rs_arg : row_n, vrs = rs_arg ? rs_arg : row_n;
+    const int per = n_head / kv_heads;
+    strata::sycl_dev::q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> lm(sycl::range<1>(ATT_SG * 2), h);
+        sycl::local_accessor<float, 1> lacc(sycl::range<1>(ATT_SG * DIM), h);
+        h.parallel_for(grid(unsigned(n_head), unsigned(most_rows), unsigned(most_splits * m), ATT_SG * WARP),
+                       [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const Cu c{it};
+            const int hd = c.bx(), t = c.by(), g = hd / per;
+            const int k = c.bz() / most_splits, run = c.bz() % most_splits;
+            if (t >= pick(A.tokens, k)) return;
+            const int keys = pick(A.keys, k);
+            const long long span = att_seq_span(keys);
+            const int splits = att_seq_splits(keys, span);
+            if (run >= splits) return;
+            const int sg = c.tx() / WARP, lane = c.tx() % WARP;
+            const long long p = *pick(A.at, k) + t;
+            const long long r0 = (long long) run * span;
+            const long long r1 = sycl::min(p, r0 + span - 1);
+            const float* qr = pick(A.q, k) + (size_t(t) * n_head + hd) * DIM;
+            float qv[PER], acc[PER];
+#pragma unroll
+            for (int i = 0; i < PER; ++i) {
+                qv[i] = qr[lane + i * WARP];
+                acc[i] = 0.0f;
+            }
+            const float ninf = -std::numeric_limits<float>::infinity();
+            float mx_s = ninf, l_s = 0.0f;
+            const uint16_t* kc_f = nullptr;
+            const uint16_t* vc_f = nullptr;
+            Kvq8 kq8{}, vq8{};
+            if constexpr (Q8) {
+                kq8 = {pick(A.kc, k), pick(A.ks, k), krs};
+                vq8 = {pick(A.vc, k), pick(A.vs, k), vrs};
+            } else {
+                kc_f = pick(A.kc, k);
+                vc_f = pick(A.vc, k);
+            }
+            attend_keys<PER, 4, false>(qv, acc, mx_s, l_s, r0 + sg, r1, ATT_SG, g, lane, 0, scale, kc_f, vc_f, row_n,
+                                       kq8, vq8, krs, vrs);
+            if (lane == 0) {
+                lm[2 * sg] = mx_s;
+                lm[2 * sg + 1] = l_s;
+            }
+#pragma unroll
+            for (int i = 0; i < PER; ++i) lacc[sg * DIM + lane + i * WARP] = acc[i];
+            sync_block(it);
+            float mx = ninf;
+            for (int s = 0; s < ATT_SG; ++s) mx = sycl::fmax(mx, lm[2 * s]);
+            float sum = 0.0f;
+            for (int s = 0; s < ATT_SG; ++s)
+                if (lm[2 * s + 1] > 0.0f) sum += lm[2 * s + 1] * sycl::exp(lm[2 * s] - mx);
+            const size_t th = size_t(t) * n_head + hd;
+            float* dst = direct ? pick(A.out, k) + th * DIM
+                                : pick(A.score, k) + (th * splits + run) * (DIM + 2) + 2;
+            for (int i = c.tx(); i < DIM; i += c.dx()) {
+                float v = 0.0f;
+                for (int s = 0; s < ATT_SG; ++s)
+                    if (lm[2 * s + 1] > 0.0f) v += lacc[s * DIM + i] * sycl::exp(lm[2 * s] - mx);
+                dst[i] = direct ? (sum > 0.0f ? v / sum : 0.0f) : v;
+            }
+            if (!direct && c.tx() == 0) {
+                dst[-2] = mx;
+                dst[-1] = sum;
+            }
+        });
+    });
+    if (direct) return;
+    attend_join_seqs<DIM>(A, m, n_head, most_rows, stream);
+}
+
+}  // namespace
+
+bool attend_seqs_plan(AttnSeqs& a, float* score, size_t score_floats, int chunk, int dim, int n_head, int kv_heads) {
+    if (a.n < 1 || a.n > AttnSeqs::kMax) return false;
+    if (kv_heads <= 0 || n_head <= 0 || (n_head % kv_heads) != 0) return false;
+    if (dim != 64 && dim != 128 && dim != 256 && dim != 512) return false;
+    if (!score || score_floats == 0) return false;
+    if (!a.f16 && (dim % 32) != 0) return false;
+    size_t at = 0;
+    for (int k = 0; k < a.n; ++k) {
+        const int c = a.tokens[k], keys = a.keys[k];
+        if (c < 1 || c > chunk || keys < 1 || !a.q[k] || !a.out[k] || !a.kc[k] || !a.vc[k] || !a.at[k]) return false;
+        if (!a.f16 && (!a.ks[k] || !a.vs[k])) return false;
+        const long long span = att_seq_span(keys);
+        const int splits = att_seq_splits(keys, span);
+        const size_t mine = size_t(c) * size_t(n_head) * size_t(splits) * size_t(dim + 2);
+        if (at + mine > score_floats) return false;
+        a.score[k] = score + at;
+        a.wt[k] = nullptr;
+        at += (mine + 3) / 4 * 4;
+    }
+    return true;
+}
+
+void attend_seqs(const AttnSeqs& a, int dim, int n_head, int kv_heads, float scale, void* stream) {
+    if (a.n < 1 || a.n > AttnSeqs::kMax) throw std::invalid_argument("attend_seqs: 1 to 32 sequences");
+    if (n_head % kv_heads) throw std::invalid_argument("attend_seqs: heads in whole groups");
+    const int per = n_head / kv_heads;
+    const size_t row_n = size_t(kv_heads) * size_t(dim);
+    const size_t rs_eff = a.rs ? a.rs : row_n;
+    auto dispatch_chunk = [&](const auto& args, auto q8_tag, int m, bool aligned_ok, int most_rows, int most_splits) {
+        constexpr bool Q8 = decltype(q8_tag)::value;
+        const bool direct = most_splits == 1;
+        if (dim == 64 && (per % 4) == 0 && aligned_ok && attend_dec64_on()) {
+            attend_dec64_seqs<4, Q8>(args, m, n_head, kv_heads, scale, rs_eff, most_rows, most_splits, direct, stream);
+            return;
+        }
+        if (dim == 128 && (per % 4) == 0 && aligned_ok && attend_dec64_on()) {
+            attend_dec128_seqs<4, Q8>(args, m, n_head, kv_heads, scale, rs_eff, most_rows, most_splits, direct, stream);
+            return;
+        }
+        switch (dim) {
+        case 64: attend_generic_seqs<2, Q8>(args, m, n_head, kv_heads, scale, rs_eff, most_rows, most_splits, direct, stream); break;
+        case 128: attend_generic_seqs<4, Q8>(args, m, n_head, kv_heads, scale, rs_eff, most_rows, most_splits, direct, stream); break;
+        case 256: attend_generic_seqs<8, Q8>(args, m, n_head, kv_heads, scale, rs_eff, most_rows, most_splits, direct, stream); break;
+        case 512: attend_generic_seqs<16, Q8>(args, m, n_head, kv_heads, scale, rs_eff, most_rows, most_splits, direct, stream); break;
+        default: throw std::invalid_argument("attend_seqs: SYCL takes heads of 64, 128, 256 or 512 values");
+        }
+    };
+    for (int k0 = 0; k0 < a.n; k0 += ATT_SEQ_CHUNK) {
+        const int m = std::min(ATT_SEQ_CHUNK, a.n - k0);
+        int most_rows = 0, most_splits = 0;
+        bool aligned_ok = a.f16 ? true : ((rs_eff & 3) == 0);
+        if (a.f16) {
+            AttSeqArgsF16 args{};
+            for (int i = 0; i < m; ++i) {
+                const int k = k0 + i;
+                args.q[i] = a.q[k];
+                args.out[i] = a.out[k];
+                args.score[i] = a.score[k];
+                args.kc[i] = reinterpret_cast<const uint16_t*>(a.kc[k]);
+                args.vc[i] = reinterpret_cast<const uint16_t*>(a.vc[k]);
+                args.at[i] = a.at[k];
+                args.keys[i] = a.keys[k];
+                args.tokens[i] = a.tokens[k];
+                if (reinterpret_cast<uintptr_t>(args.kc[i]) % 8 != 0 ||
+                    reinterpret_cast<uintptr_t>(args.vc[i]) % 8 != 0)
+                    aligned_ok = false;
+                most_rows = std::max(most_rows, a.tokens[k]);
+                most_splits = std::max(most_splits, att_seq_splits(a.keys[k], att_seq_span(a.keys[k])));
+            }
+            dispatch_chunk(args, std::false_type{}, m, aligned_ok, most_rows, most_splits);
+        } else {
+            AttSeqArgsQ8 args{};
+            for (int i = 0; i < m; ++i) {
+                const int k = k0 + i;
+                args.q[i] = a.q[k];
+                args.out[i] = a.out[k];
+                args.score[i] = a.score[k];
+                args.kc[i] = a.kc[k];
+                args.ks[i] = a.ks[k];
+                args.vc[i] = a.vc[k];
+                args.vs[i] = a.vs[k];
+                args.at[i] = a.at[k];
+                args.keys[i] = a.keys[k];
+                args.tokens[i] = a.tokens[k];
+                if (reinterpret_cast<uintptr_t>(args.kc[i]) % 4 != 0 ||
+                    reinterpret_cast<uintptr_t>(args.vc[i]) % 4 != 0)
+                    aligned_ok = false;
+                most_rows = std::max(most_rows, a.tokens[k]);
+                most_splits = std::max(most_splits, att_seq_splits(a.keys[k], att_seq_span(a.keys[k])));
+            }
+            dispatch_chunk(args, std::true_type{}, m, aligned_ok, most_rows, most_splits);
+        }
+    }
 }
 
 // ---- routing on the card (route_rows), the experts' sum

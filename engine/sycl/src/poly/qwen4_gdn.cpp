@@ -593,6 +593,151 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
     });
 }
 
+void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                              const SeqStates& seqs_conv, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
+                              const float* dt, const float* a, const SeqStates& seqs_gdn, const float* o_norm,
+                              float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
+                              float eps, void* stream) {
+    if (rows <= 0) return;
+    if (s_dim != 128) throw std::invalid_argument("q4_gdn_decode_fused_seqs: requires s_dim == 128");
+    if (seqs_conv.n < 1 || seqs_conv.n > SeqStates::kMax || seqs_gdn.n != seqs_conv.n)
+        throw std::invalid_argument("q4_gdn_decode_fused_seqs: 1 to 32 sequences");
+    bool any_gdn_snap = false;
+    for (int k = 0; k < seqs_conv.n; ++k) {
+        if (seqs_conv.snap[k] && seqs_conv.snap_fmt != kSnapF32)
+            throw std::invalid_argument("q4_gdn_decode_fused_seqs: F32 snapshots only on SYCL");
+        if (seqs_gdn.snap[k]) {
+            if (seqs_gdn.snap_fmt != kSnapF32)
+                throw std::invalid_argument("q4_gdn_decode_fused_seqs: F32 snapshots only on SYCL");
+            any_gdn_snap = true;
+        }
+    }
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * s_dim;
+    const SeqStates Sc = seqs_conv;
+    const SeqStates Sg = seqs_gdn;
+
+    // 1. q4_gdn_conv_l2_gates_seqs_kernel
+    with_local(stream, grid(unsigned(conv_heads + 1), unsigned(Sc.n), 1, unsigned(s_dim)), 4,
+               [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const int b = c.bx(), d = c.tx(), k = c.by();
+        const int seq_rows = pick(Sc.rows, k);
+        if (seq_rows <= 0) return;
+        const size_t row0 = size_t(pick(Sc.first, k));
+        const int d_inner = v_heads * s_dim;
+        const size_t qg_stride = size_t(conv_dim + d_inner);
+        const float* qg_k = qkv_gate + row0 * qg_stride;
+        const float* ba_k = beta_alpha + row0 * size_t(2 * v_heads);
+        float* qkv_k = qkv_tmp + row0 * size_t(conv_dim);
+        float* alpha_k = alpha_tmp + row0 * size_t(v_heads);
+        float* beta_k = beta_tmp + row0 * size_t(v_heads);
+        if (b == conv_heads) {
+            const int total = seq_rows * v_heads;
+            for (int at = d; at < total; at += c.dx()) {
+                const int t = at / v_heads;
+                const int h = at - t * v_heads;
+                const float* ba = ba_k + size_t(t) * size_t(2 * v_heads);
+                const float raw_b = ba[h];
+                const float raw_a = ba[v_heads + h];
+                const float g = raw_a + dt[h];
+                alpha_k[at] = sycl::exp((g > 20.0f ? g : sycl::log(1.0f + sycl::exp(g))) * a[h]);
+                beta_k[at] = sigmoid(raw_b);
+            }
+            return;
+        }
+        const int ch = b * s_dim + d;
+        const bool is_q = b < k_heads;
+        const bool is_qk = b < 2 * k_heads;
+        const float q_scale = 1.0f / sycl::sqrt(float(s_dim));
+        const float* wc = conv_w + size_t(ch) * 4;
+        const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+        float* st = pick(Sc.state, k) + size_t(ch) * 3;
+        float* snap_past = static_cast<float*>(pick(Sc.snap, k));
+        float s0 = st[0], s1 = st[1], s2 = st[2];
+        for (int t = 0; t < seq_rows; ++t) {
+            const float v = qg_k[size_t(t) * qg_stride + ch];
+            const float sum = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+            s0 = s1;
+            s1 = s2;
+            s2 = v;
+            if (snap_past && t == 0) {
+                float* dst = snap_past + size_t(ch) * 3;
+                dst[0] = s0;
+                dst[1] = s1;
+                dst[2] = s2;
+            }
+            float y = sum * sigmoid(sum);
+            if (is_qk) {
+                const float ss = block_sum_128(y * y, part, it);
+                y = y / sycl::sqrt(ss + eps);
+                if (is_q) y *= q_scale;
+            }
+            qkv_k[size_t(t) * size_t(conv_dim) + ch] = y;
+        }
+        st[0] = s0;
+        st[1] = s1;
+        st[2] = s2;
+    });
+
+    // 2. q4_gdn_state_reg_seqs_kernel<4>
+    const int columns = std::min(s_dim, 128 / WARP);
+    const int blocks = v_heads * ((s_dim + columns - 1) / columns);
+    const int threads = columns * WARP;
+    const float* qkv_c = qkv_tmp;
+    const float* decay = alpha_tmp;
+    const float* share = beta_tmp;
+    const bool is_xe2 = strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
+    if (!is_xe2 && !any_gdn_snap) {
+        q(stream).parallel_for(grid(unsigned(blocks), unsigned(Sg.n), 1, unsigned(threads)),
+                               [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const Cu c{it};
+            const int k = c.by();
+            const int seq_rows = pick(Sg.rows, k);
+            if (seq_rows <= 0) return;
+            const size_t row0 = size_t(pick(Sg.first, k));
+            const size_t d_inner = size_t(s_dim) * v_heads;
+            state_reg_nosnap<4>(c, qkv_c + row0 * size_t(conv_dim), decay + row0 * size_t(v_heads),
+                                share + row0 * size_t(v_heads), pick(Sg.state, k), out + row0 * d_inner,
+                                s_dim, v_heads, k_heads, seq_rows);
+        });
+    } else {
+        q(stream).parallel_for(grid(unsigned(blocks), unsigned(Sg.n), 1, unsigned(threads)),
+                               [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const Cu c{it};
+            const int k = c.by();
+            const int seq_rows = pick(Sg.rows, k);
+            if (seq_rows <= 0) return;
+            const size_t row0 = size_t(pick(Sg.first, k));
+            const size_t d_inner = size_t(s_dim) * v_heads;
+            float* sp = static_cast<float*>(pick(Sg.snap, k));
+            state_reg<4>(c, qkv_c + row0 * size_t(conv_dim), decay + row0 * size_t(v_heads),
+                         share + row0 * size_t(v_heads), pick(Sg.state, k), out + row0 * d_inner,
+                         s_dim, v_heads, k_heads, seq_rows, sp, 0, sp ? 1u : 0u);
+        });
+    }
+
+    // 3. q4_gdn_out_sigmoid_quant_kernel across all `rows`
+    QB* xq = (QB*) out_xq;
+    with_local(stream, grid(unsigned(rows * v_heads), 1, 1, unsigned(s_dim)), 4,
+               [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const int bh = c.bx();
+        const int t = bh / v_heads;
+        const int h = bh - t * v_heads;
+        const int d = c.tx();
+        const int d_inner = v_heads * s_dim;
+        const size_t qg_stride = size_t(conv_dim + d_inner);
+        const size_t at = size_t(bh) * s_dim + d;
+        const float o = out[at];
+        const float os = block_sum_128(o * o, part, it);
+        const float zz = qkv_gate[size_t(t) * qg_stride + size_t(conv_dim) + size_t(h) * s_dim + d];
+        const float y = o / sycl::sqrt(os / float(s_dim) + eps) * o_norm[d] * sigmoid(zz);
+        out[at] = y;
+        if (xq) q8_put(xq + size_t(t) * (d_inner >> 5), h * s_dim + d, y);
+    });
+}
+
 
 // ---- the read-only verify window (qwen4.cu's q4_gdn_decode_fused_ro and q4_gdn_commit_all_layers)
 //

@@ -971,5 +971,253 @@ int main() {
             sycl::free(dx, q), sycl::free(db, q), sycl::free(dc, q), sycl::free(ds, q), sycl::free(dat, q);
         }
     }
+    // --- Task 7: head_norm_rope_rows, attend_seqs_plan, and attend_seqs ---
+    {
+        // 1. head_norm_rope_rows vs CPU double reference
+        std::mt19937 rr(404);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (int rdim : {64, 128, 256}) {
+            const int heads = 8, rows = 5, x_stride = rdim + (rdim == 128 ? 16 : 0), n_rot = rdim == 256 ? 128 : rdim;
+            const float eps = 1e-6f, theta_scale = std::pow(10000.0f, -2.0f / float(n_rot));
+            std::vector<float> hx(size_t(rows) * heads * x_stride), hw(rdim), hy(size_t(rows) * heads * rdim);
+            std::vector<long long> turns(size_t(rows) * 2);
+            for (auto& v : hx) v = nd(rr);
+            for (auto& v : hw) v = 0.5f + std::fabs(nd(rr)) * 0.25f;
+            for (int t = 0; t < rows; ++t) {
+                turns[2 * t] = 7 + t * 31;
+                turns[2 * t + 1] = 100 + t;
+            }
+            auto* dx = sycl::malloc_device<float>(hx.size(), q);
+            auto* dw = sycl::malloc_device<float>(hw.size(), q);
+            auto* dy = sycl::malloc_device<float>(hy.size(), q);
+            auto* dt = sycl::malloc_device<long long>(turns.size(), q);
+            q.memcpy(dx, hx.data(), hx.size() * 4).wait();
+            q.memcpy(dw, hw.data(), hw.size() * 4).wait();
+            q.memcpy(dt, turns.data(), turns.size() * 8).wait();
+            strata::poly::head_norm_rope_rows(dx, x_stride, dw, dy, rdim, heads, n_rot, theta_scale, rows, eps,
+                                              nullptr, 1, dt);
+            q.memcpy(hy.data(), dy, hy.size() * 4).wait();
+            double worst = 0.0;
+            const int half = n_rot / 2;
+            for (int t = 0; t < rows; ++t) {
+                const double own = double(turns[2 * t]);
+                for (int h = 0; h < heads; ++h) {
+                    const float* xr = hx.data() + size_t(t * heads + h) * x_stride;
+                    double ss = 0.0;
+                    for (int i = 0; i < rdim; ++i) ss += double(xr[i]) * double(xr[i]);
+                    const double sc = 1.0 / std::sqrt(ss / double(rdim) + eps);
+                    for (int i = 0; i < rdim; ++i) {
+                        double ref = 0.0;
+                        if (i >= n_rot) {
+                            ref = double(xr[i]) * sc * double(hw[i]);
+                        } else {
+                            const int j = i < half ? i : i - half;
+                            const double th = own * std::pow(double(theta_scale), double(j));
+                            const double x0 = double(xr[j]) * sc * double(hw[j]);
+                            const double x1 = double(xr[j + half]) * sc * double(hw[j + half]);
+                            ref = i < half ? x0 * std::cos(th) - x1 * std::sin(th)
+                                           : x0 * std::sin(th) + x1 * std::cos(th);
+                        }
+                        worst = std::max(worst, std::fabs(ref - double(hy[size_t(t * heads + h) * rdim + i])));
+                    }
+                }
+            }
+            const bool ok = worst < 1e-4;
+            bad += !ok;
+            std::printf("head_norm_rope_rows (dim=%d n_rot=%d stride=%d): worst err %.2e %s\n", rdim, n_rot, x_stride,
+                        worst, ok ? "ok" : "FAIL");
+            sycl::free(dx, q), sycl::free(dw, q), sycl::free(dy, q), sycl::free(dt, q);
+        }
+
+        // 2. attend_seqs_plan negative checks
+        {
+            strata::poly::AttnSeqs bad_s{};
+            auto* dsc = sycl::malloc_device<float>(1024, q);
+            bool neg_ok = true;
+            bad_s.n = 0;
+            neg_ok &= !strata::poly::attend_seqs_plan(bad_s, dsc, 1024, 4, 64, 32, 8);
+            bad_s.n = 33;
+            neg_ok &= !strata::poly::attend_seqs_plan(bad_s, dsc, 1024, 4, 64, 32, 8);
+            bad_s.n = 1;
+            bad_s.f16 = true;
+            bad_s.tokens[0] = 1;
+            bad_s.keys[0] = 64;
+            bad_s.q[0] = dsc;
+            bad_s.out[0] = dsc;
+            bad_s.kc[0] = reinterpret_cast<const int8_t*>(dsc);
+            bad_s.vc[0] = reinterpret_cast<const int8_t*>(dsc);
+            bad_s.at[0] = reinterpret_cast<const long long*>(dsc);
+            neg_ok &= !strata::poly::attend_seqs_plan(bad_s, nullptr, 1024, 4, 64, 32, 8);
+            neg_ok &= !strata::poly::attend_seqs_plan(bad_s, dsc, 16, 4, 64, 32, 8);
+            neg_ok &= !strata::poly::attend_seqs_plan(bad_s, dsc, 1024, 4, 96, 32, 8);
+            bad_s.tokens[0] = 5;
+            neg_ok &= !strata::poly::attend_seqs_plan(bad_s, dsc, 1024, 4, 64, 32, 8);
+            bad_s.tokens[0] = 1;
+            bad_s.f16 = false;
+            neg_ok &= !strata::poly::attend_seqs_plan(bad_s, dsc, 1024, 4, 64, 32, 8);  // missing ks/vs
+            bad += !neg_ok;
+            std::printf("attend_seqs_plan negative checks: %s\n", neg_ok ? "ok" : "FAIL");
+            sycl::free(dsc, q);
+        }
+
+        // 3. attend_seqs (FP16 + Q8_0, fast dec64, fast dec128, generic dim=256 / per=2, n=4 & n=10 chunking)
+        struct SeqCfg {
+            const char* name;
+            int dim, n_head, kv, n_seq;
+            bool f16;
+            bool unaligned;
+        };
+        const SeqCfg cfgs[] = {
+            {"f16_dec64_n4", 64, 32, 8, 4, true, false},
+            {"q8_dec64_n4", 64, 32, 8, 4, false, false},
+            {"f16_dec64_n10", 64, 16, 4, 10, true, false},
+            {"f16_dec128_n4", 128, 32, 8, 4, true, false},
+            {"q8_dec128_n4", 128, 16, 2, 4, false, false},
+            {"f16_gen256_n4", 256, 16, 2, 4, true, false},
+            {"q8_gen256_n4", 256, 16, 2, 4, false, false},
+            {"f16_gen64_per2", 64, 8, 4, 3, true, false},
+            {"f16_unalign64", 64, 16, 4, 2, true, true},
+        };
+        for (const auto& cfg : cfgs) {
+            const int per = cfg.n_head / cfg.kv, row_w = cfg.kv * cfg.dim, nb = row_w / 32;
+            const float scale = 1.0f / std::sqrt(float(cfg.dim));
+            strata::poly::AttnSeqs seqs{};
+            seqs.n = cfg.n_seq;
+            seqs.f16 = cfg.f16;
+            std::vector<int> s_tok(cfg.n_seq), s_pos(cfg.n_seq), s_room(cfg.n_seq);
+            std::vector<std::vector<float>> hq(cfg.n_seq), hkf(cfg.n_seq), hvf(cfg.n_seq), ho(cfg.n_seq);
+            std::vector<float*> dq_p(cfg.n_seq), do_p(cfg.n_seq);
+            std::vector<uint16_t*> dkh_p(cfg.n_seq), dvh_p(cfg.n_seq), dks_p(cfg.n_seq), dvs_p(cfg.n_seq);
+            std::vector<int8_t*> dkc_p(cfg.n_seq), dvc_p(cfg.n_seq);
+            std::vector<long long*> dat_p(cfg.n_seq);
+            std::vector<void*> to_free;
+            const int pad_h = cfg.unaligned ? 2 : 0;  // 4-byte offset (breaks 8-byte uint2 alignment)
+            size_t total_score = 0;
+            int max_tok = 0;
+            for (int s = 0; s < cfg.n_seq; ++s) {
+                static const int kToks[] = {1, 2, 1, 3, 1, 2, 1, 1, 2, 1};
+                static const int kRooms[] = {12, 160, 420, 720, 64, 300, 130, 520, 96, 280};
+                static const int kPoss[] = {5, 140, 390, 700, 40, 275, 127, 500, 80, 260};
+                s_tok[s] = kToks[s % 10];
+                s_room[s] = kRooms[s % 10];
+                s_pos[s] = kPoss[s % 10];
+                max_tok = std::max(max_tok, s_tok[s]);
+                const size_t sp = 128;
+                total_score += size_t(s_tok[s]) * cfg.n_head * ((size_t(s_room[s]) + sp - 1) / sp) * (cfg.dim + 2) + 8;
+
+                hq[s].resize(size_t(s_tok[s]) * cfg.n_head * cfg.dim);
+                ho[s].resize(hq[s].size());
+                hkf[s].resize(size_t(s_room[s]) * row_w);
+                hvf[s].resize(size_t(s_room[s]) * row_w);
+                for (auto& v : hq[s]) v = nd(rr);
+                dq_p[s] = sycl::malloc_device<float>(hq[s].size(), q);
+                do_p[s] = sycl::malloc_device<float>(ho[s].size(), q);
+                dat_p[s] = sycl::malloc_device<long long>(2, q);
+                to_free.push_back(dq_p[s]);
+                to_free.push_back(do_p[s]);
+                to_free.push_back(dat_p[s]);
+                long long at2[2] = {s_pos[s], s_pos[s]};
+                q.memcpy(dq_p[s], hq[s].data(), hq[s].size() * 4).wait();
+                q.memcpy(dat_p[s], at2, 16).wait();
+                seqs.q[s] = dq_p[s];
+                seqs.out[s] = do_p[s];
+                seqs.at[s] = dat_p[s];
+                seqs.keys[s] = s_room[s];
+                seqs.tokens[s] = s_tok[s];
+
+                if (cfg.f16) {
+                    std::vector<uint16_t> kc(hkf[s].size()), vc(hvf[s].size());
+                    for (size_t i = 0; i < kc.size(); ++i) {
+                        sycl::half a(nd(rr)), b(nd(rr));
+                        kc[i] = sycl::bit_cast<uint16_t>(a);
+                        vc[i] = sycl::bit_cast<uint16_t>(b);
+                        hkf[s][i] = float(a);
+                        hvf[s][i] = float(b);
+                    }
+                    dkh_p[s] = sycl::malloc_device<uint16_t>(kc.size() + pad_h, q);
+                    dvh_p[s] = sycl::malloc_device<uint16_t>(vc.size() + pad_h, q);
+                    to_free.push_back(dkh_p[s]);
+                    to_free.push_back(dvh_p[s]);
+                    q.memcpy(dkh_p[s] + pad_h, kc.data(), kc.size() * 2).wait();
+                    q.memcpy(dvh_p[s] + pad_h, vc.data(), vc.size() * 2).wait();
+                    seqs.kc[s] = reinterpret_cast<const int8_t*>(dkh_p[s] + pad_h);
+                    seqs.vc[s] = reinterpret_cast<const int8_t*>(dvh_p[s] + pad_h);
+                } else {
+                    std::vector<int8_t> kc(hkf[s].size()), vc(hvf[s].size());
+                    std::vector<uint16_t> ks(size_t(s_room[s]) * nb), vs(ks.size());
+                    std::uniform_int_distribution<int> id(-100, 100);
+                    for (size_t b = 0; b < ks.size(); ++b) {
+                        sycl::half sk(0.01f + std::fabs(nd(rr)) * 0.02f), sv(0.01f + std::fabs(nd(rr)) * 0.02f);
+                        ks[b] = sycl::bit_cast<uint16_t>(sk);
+                        vs[b] = sycl::bit_cast<uint16_t>(sv);
+                        for (int j = 0; j < 32; ++j) {
+                            kc[b * 32 + j] = int8_t(id(rr));
+                            vc[b * 32 + j] = int8_t(id(rr));
+                            hkf[s][b * 32 + j] = float(kc[b * 32 + j]) * float(sk);
+                            hvf[s][b * 32 + j] = float(vc[b * 32 + j]) * float(sv);
+                        }
+                    }
+                    dkc_p[s] = sycl::malloc_device<int8_t>(kc.size(), q);
+                    dvc_p[s] = sycl::malloc_device<int8_t>(vc.size(), q);
+                    dks_p[s] = sycl::malloc_device<uint16_t>(ks.size(), q);
+                    dvs_p[s] = sycl::malloc_device<uint16_t>(vs.size(), q);
+                    to_free.push_back(dkc_p[s]);
+                    to_free.push_back(dvc_p[s]);
+                    to_free.push_back(dks_p[s]);
+                    to_free.push_back(dvs_p[s]);
+                    q.memcpy(dkc_p[s], kc.data(), kc.size()).wait();
+                    q.memcpy(dvc_p[s], vc.data(), vc.size()).wait();
+                    q.memcpy(dks_p[s], ks.data(), ks.size() * 2).wait();
+                    q.memcpy(dvs_p[s], vs.data(), vs.size() * 2).wait();
+                    seqs.kc[s] = dkc_p[s];
+                    seqs.vc[s] = dvc_p[s];
+                    seqs.ks[s] = dks_p[s];
+                    seqs.vs[s] = dvs_p[s];
+                }
+            }
+            auto* dscore = sycl::malloc_device<float>(total_score, q);
+            const bool planned = strata::poly::attend_seqs_plan(seqs, dscore, total_score, max_tok, cfg.dim,
+                                                                cfg.n_head, cfg.kv);
+            double worst = 0.0;
+            bool ok = planned;
+            if (planned) {
+                strata::poly::attend_seqs(seqs, cfg.dim, cfg.n_head, cfg.kv, scale, nullptr);
+                for (int s = 0; s < cfg.n_seq; ++s) {
+                    q.memcpy(ho[s].data(), do_p[s], ho[s].size() * 4).wait();
+                    for (int t = 0; t < s_tok[s]; ++t) {
+                        const int p = s_pos[s] + t;
+                        for (int h = 0; h < cfg.n_head; ++h) {
+                            const int g = h / per;
+                            std::vector<double> sc(p + 1);
+                            double mx = -1e300;
+                            for (int key = 0; key <= p; ++key) {
+                                double dot = 0.0;
+                                for (int d = 0; d < cfg.dim; ++d)
+                                    dot += double(hq[s][(size_t(t) * cfg.n_head + h) * cfg.dim + d]) *
+                                           double(hkf[s][(size_t(key) * cfg.kv + g) * cfg.dim + d]);
+                                sc[key] = dot * scale;
+                                mx = std::max(mx, sc[key]);
+                            }
+                            double sum = 0.0;
+                            for (double& v : sc) sum += v = std::exp(v - mx);
+                            for (int d = 0; d < cfg.dim; ++d) {
+                                double o = 0.0;
+                                for (int key = 0; key <= p; ++key)
+                                    o += sc[key] * double(hvf[s][(size_t(key) * cfg.kv + g) * cfg.dim + d]);
+                                worst = std::max(worst, std::fabs(o / sum -
+                                                                  double(ho[s][(size_t(t) * cfg.n_head + h) * cfg.dim + d])));
+                            }
+                        }
+                    }
+                }
+                ok = worst < 1e-4;
+            }
+            bad += !ok;
+            std::printf("attend_seqs %-14s: plan=%d worst err %.2e %s\n", cfg.name, planned ? 1 : 0, worst,
+                        ok ? "ok" : "FAIL");
+            sycl::free(dscore, q);
+            for (void* p : to_free) sycl::free(p, q);
+        }
+    }
     return bad ? 1 : 0;
 }

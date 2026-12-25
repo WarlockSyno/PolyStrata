@@ -9916,9 +9916,6 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         o.dmtp_dir.clear();
     }
 #if defined(STRATA_GPU_SYCL)
-    // Qwen4 on SYCL writes one answer at a time: the kernels of several sequences in one step have no SYCL code yet.
-    if (name == "qwen4exp" && o.batch > 0)
-        throw std::runtime_error("Qwen4 on SYCL: --batch (several answers written together) has no SYCL code yet");
     // Qwen4 on SYCL keeps its rollback snapshots in F32: the 16-bit ones (--snap-dtype) have no SYCL code yet.
     if (name == "qwen4exp" && o.snap_dtype != SnapDtype::kF32) {
         std::fprintf(stderr, "strata-poly: Qwen4 on SYCL: --snap-dtype fp16 and bf16 have no SYCL code yet, F32 snapshots\n");

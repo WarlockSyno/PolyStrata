@@ -1603,10 +1603,11 @@ struct IdsGroups {
 };
 static_assert(sizeof(IdsGroups) <= kMmvqIdsGroupBytes, "IdsGroups fits kMmvqIdsGroupBytes");
 
-bool ids_group_on() {   // STRATA_IDS_GROUP=0: each pair on its own, the expert read again for every row that picks it
+bool ids_group_on() {   // STRATA_IDS_GROUP=0/1 overrides; default off on DG2 (non-Xe2) where the 8-way switch spills GRFs
     static const bool on = [] {
         const char* v = std::getenv("STRATA_IDS_GROUP");
-        return !(v && *v && v[0] == '0');
+        if (v && *v) return v[0] != '0';
+        return strata::poly::xe::has_2d_block_io(strata::gpu::sycl_queue(nullptr).get_device());
     }();
     return on;
 }

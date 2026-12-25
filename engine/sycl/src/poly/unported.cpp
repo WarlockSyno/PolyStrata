@@ -25,9 +25,6 @@
 
 auto strata::poly::attend_int8(float const*, strata::poly::KvInt8, strata::poly::KvInt8, strata::poly::KvInt8, long, int, float*, int, float*, int, int, int, float, void*, int, int, bool, long long const*, int) -> void { strata_poly_sycl_unported("poly::attend_int8"); }
 auto strata::poly::attend_int8_mixed(float const*, strata::poly::KvInt8, strata::poly::KvInt8, unsigned short const*, long, int, float*, int, float*, int, int, int, float, void*, int, int, bool, long long const*, int) -> void { strata_poly_sycl_unported("poly::attend_int8_mixed"); }
-auto strata::poly::attend_seqs(strata::poly::AttnSeqs const&, int, int, int, float, void*) -> void { strata_poly_sycl_unported("poly::attend_seqs"); }
-// No attend_seqs kernels on SYCL yet; return false so attn_rows() falls back to per-row attend().
-auto strata::poly::attend_seqs_plan(strata::poly::AttnSeqs&, float*, unsigned long, int, int, int, int) -> bool { return false; }
 auto strata::poly::bell_ack(strata::poly::ExpertBell*, unsigned int, void*) -> void { strata_poly_sycl_unported("poly::bell_ack"); }
 auto strata::poly::bell_add(strata::poly::ExpertBell const*, unsigned int const*, float const*, float*, int, void*) -> void { strata_poly_sycl_unported("poly::bell_add"); }
 auto strata::poly::bell_add_defer(strata::poly::ExpertBell const*, unsigned int*, float const*, float*, float const*, float const*, float*, int, void*) -> void { strata_poly_sycl_unported("poly::bell_add_defer"); }
@@ -35,7 +32,6 @@ auto strata::poly::bell_add_ink_defer(strata::poly::ExpertBell const*, unsigned 
 auto strata::poly::bell_ring(void const* const*, int const*, float*, int, int, int, int, float const*, float*, int, strata::poly::ExpertBell*, unsigned int*, void*, int, bool, float const*) -> void { strata_poly_sycl_unported("poly::bell_ring"); }
 auto strata::poly::bell_ring_defer(void const* const*, int const*, float*, int, int, int, int, int, float const*, float*, float*, int, strata::poly::ExpertBell*, unsigned int*, void*, int, bool, float const*) -> void { strata_poly_sycl_unported("poly::bell_ring_defer"); }
 auto strata::poly::conv4_block_silu(float const*, float const*, float const*, float const*, float*, int, int, void*) -> void { strata_poly_sycl_unported("poly::conv4_block_silu"); }
-auto strata::poly::conv4_silu_seqs(float const*, strata::poly::SeqStates const&, float const*, float*, int, void*) -> void { strata_poly_sycl_unported("poly::conv4_silu_seqs"); }
 auto strata::poly::coreset_mask(float*, int, int, int, float, void*) -> void { strata_poly_sycl_unported("poly::coreset_mask"); }
 auto strata::poly::count_picks(int const*, int, int, int*, void*) -> void { strata_poly_sycl_unported("poly::count_picks"); }
 auto strata::poly::dequant_int8_to_f16(signed char const*, unsigned short const*, unsigned short*, long, void*) -> void { strata_poly_sycl_unported("poly::dequant_int8_to_f16"); }
@@ -68,13 +64,11 @@ auto strata::poly::fdec_xor_enabled() -> bool { return false; }
 auto strata::poly::fdec_xor_override(int) -> void {}
 auto strata::poly::fdec_xor_warmup(int) -> void {}
 auto strata::poly::gdn_block(float*, float*, float*, float const*, float const*, float const*, float const*, float const*, float const*, float const*, float const*, float*, float*, int, int, int, int, float, void*) -> void { strata_poly_sycl_unported("poly::gdn_block"); }
-auto strata::poly::gdn_step_seqs(float*, float*, float*, float const*, float const*, strata::poly::SeqStates const&, float const*, float const*, float*, int, int, int, int, float, void*) -> void { strata_poly_sycl_unported("poly::gdn_step_seqs"); }
 auto strata::poly::guard_half_sums(float*, long, int, int, float*, void*) -> void { strata_poly_sycl_unported("poly::guard_half_sums"); }
 auto strata::poly::hc_head(float const*, float const*, float const*, float const*, float*, float*, int, int, float, float, void*) -> void { strata_poly_sycl_unported("poly::hc_head"); }
 auto strata::poly::hc_mean(float const*, float*, int, int, void*) -> void { strata_poly_sycl_unported("poly::hc_mean"); }
 auto strata::poly::hc_post(float const*, float const*, float*, int, int, void*) -> void { strata_poly_sycl_unported("poly::hc_post"); }
 auto strata::poly::hc_pre(float const*, float const*, float const*, float const*, float*, float*, float*, int, int, float, float, int, void*) -> void { strata_poly_sycl_unported("poly::hc_pre"); }
-auto strata::poly::head_norm_rope_rows(float const*, int, float const*, float*, int, int, int, float, int, float, void*, int, long long const*) -> void { strata_poly_sycl_unported("poly::head_norm_rope_rows"); }
 auto strata::poly::head_norm_rope_yarn(float const*, int, float const*, float*, int, int, int, float, long, int, float, void*, strata::poly::RopeYarn const&, long long const*) -> void { strata_poly_sycl_unported("poly::head_norm_rope_yarn"); }
 auto strata::poly::idx_pool(float const*, int, float*, float const*, int, int, long, int, void*) -> void { strata_poly_sycl_unported("poly::idx_pool"); }
 auto strata::poly::idx_score(float const*, float const*, float const*, float*, int, int, int, int, long, int, void*) -> void { strata_poly_sycl_unported("poly::idx_score"); }
@@ -89,9 +83,6 @@ auto strata::poly::merge_attn_piece(float*, float*, float const*, float const*, 
 auto strata::poly::mul_softplus(float*, float const*, int, int, int, bool, void*) -> void { strata_poly_sycl_unported("poly::mul_softplus"); }
 auto strata::poly::permute_groups(float const*, float*, int, int, int, bool, void*) -> void { strata_poly_sycl_unported("poly::permute_groups"); }
 auto strata::poly::q4_attend_nvfp4(float const*, unsigned char const*, unsigned char const*, long, int, float*, float*, unsigned long, int, int, int, float, void*, bool, long long const*, int, int, float*) -> void { strata_poly_sycl_unported("poly::q4_attend_nvfp4"); }
-auto strata::poly::q4_gdn_decode_fused_seqs(float const*, float const*, float const*, strata::poly::SeqStates const&, float*, float*, float*, float const*, float const*, strata::poly::SeqStates const&, float const*, float*, void*, int, int, int, int, float, void*) -> void { strata_poly_sycl_unported("poly::q4_gdn_decode_fused_seqs"); }
-auto strata::poly::q4_kv_append_f16_seqs(float const*, float const*, strata::poly::Q4KvF16Seqs const&, long long const*, int, int, void*) -> void { strata_poly_sycl_unported("poly::q4_kv_append_f16_seqs"); }
-auto strata::poly::q4_kv_append_f16_steps(unsigned short*, unsigned short*, float const*, float const*, int, long, int, int, void*, long long const*, unsigned short*, unsigned short*) -> void { strata_poly_sycl_unported("poly::q4_kv_append_f16_steps"); }
 auto strata::poly::q4_kv_store_nvfp4(float const*, float const*, unsigned char*, unsigned char*, int, int, long, int, void*, int) -> void { strata_poly_sycl_unported("poly::q4_kv_store_nvfp4"); }
 auto strata::poly::q4_kv_store_nvfp4_at(float const*, float const*, unsigned char*, unsigned char*, int, int, long long const*, int, int, void*) -> void { strata_poly_sycl_unported("poly::q4_kv_store_nvfp4_at"); }
 auto strata::poly::q4_lm_head_sm120_destroy(strata::poly::Q4BitplaneHead*) -> void { strata_poly_sycl_unported("poly::q4_lm_head_sm120_destroy"); }

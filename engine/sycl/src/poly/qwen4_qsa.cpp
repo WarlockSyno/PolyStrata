@@ -1985,4 +1985,56 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     }
 }
 
+void q4_kv_append_f16_steps(uint16_t* keys, uint16_t* vals, const float* k, const float* v,
+                            int kv_stride, int64_t pos, int rows, int ring, void* stream,
+                            const long long* at, uint16_t* h_keys, uint16_t* h_vals) {
+    if (rows <= 0 || kv_stride <= 0) return;
+    constexpr int kThreads = 256;
+    constexpr int kMaxGridY = 32768;
+    const unsigned gx = groups(size_t(kv_stride), kThreads);
+    const long long pos_base = (long long) pos;
+    for (int t0 = 0; t0 < rows; t0 += kMaxGridY) {
+        const int n_chunk = (rows - t0 < kMaxGridY) ? (rows - t0) : kMaxGridY;
+        q(stream).parallel_for(grid(gx, unsigned(n_chunk), 1, kThreads), [=](sycl::nd_item<3> it) {
+            const Cu c{it};
+            const int d = c.bx() * c.dx() + c.tx();
+            if (d >= kv_stride) return;
+            const int t = t0 + c.by();
+            const long long p = (at ? *at : pos_base) + (long long) t;
+            const long long dst_row = ring > 0 ? (p % ring) : p;
+            const size_t src_idx = size_t(t) * size_t(kv_stride) + size_t(d);
+            const size_t dst_idx = size_t(dst_row) * size_t(kv_stride) + size_t(d);
+            const uint16_t hk = float_to_half(k[src_idx]);
+            const uint16_t hv = float_to_half(v[src_idx]);
+            keys[dst_idx] = hk;
+            vals[dst_idx] = hv;
+            if (h_keys && h_vals) {
+                const size_t h_idx = size_t(p) * size_t(kv_stride) + size_t(d);
+                h_keys[h_idx] = hk;
+                h_vals[h_idx] = hv;
+            }
+        });
+    }
+}
+
+void q4_kv_append_f16_seqs(const float* k, const float* v, const Q4KvF16Seqs& seqs,
+                           const long long* at, int kv_stride, int rows, void* stream) {
+    if (rows <= 0 || kv_stride <= 0) return;
+    if (rows > Q4KvF16Seqs::kMax) throw std::invalid_argument("q4_kv_append_f16_seqs: too many rows");
+    constexpr int kThreads = 256;
+    const Q4KvF16Seqs sq = seqs;
+    q(stream).parallel_for(grid(groups(size_t(kv_stride), kThreads), unsigned(rows), 1, kThreads),
+                           [=](sycl::nd_item<3> it) {
+        const Cu c{it};
+        const int d = c.bx() * c.dx() + c.tx();
+        if (d >= kv_stride) return;
+        const int t = c.by();
+        const long long dst_row = at[2 * t];
+        const size_t src_idx = size_t(t) * size_t(kv_stride) + size_t(d);
+        const size_t dst_idx = size_t(dst_row) * size_t(kv_stride) + size_t(d);
+        pick(sq.keys, t)[dst_idx] = float_to_half(k[src_idx]);
+        pick(sq.vals, t)[dst_idx] = float_to_half(v[src_idx]);
+    });
+}
+
 }  // namespace strata::poly
