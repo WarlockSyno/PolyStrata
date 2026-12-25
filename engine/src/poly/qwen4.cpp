@@ -2865,6 +2865,9 @@ void Qwen4::load_block_drafter() {
         d->set_tree_mode(true, tree_temp_, tree_decay_, tree_width_);
     }
 #endif
+#if defined(STRATA_GPU_SYCL)
+    d->set_graphs_enabled(opt_.graphs);
+#endif
     if (!d->prepare(d->landing(), err))
         throw std::runtime_error("failed to prepare DFlash2 graphs: " + err);
 

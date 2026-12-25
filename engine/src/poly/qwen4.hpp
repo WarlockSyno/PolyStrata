@@ -257,6 +257,12 @@ protected:
     bool bell_early_ring() const override { return bells_on_; }
     bool whole_pdl() const override { return true; }
     bool card_route_supported() const override { return true; }
+#if defined(STRATA_GPU_SYCL)
+    // Skip small per-layer L.shared and L.tail command graphs so L0 VRAM goes to the larger L.heads graphs
+    // (L0 1.18 retains ~1.38 MiB per finalized graph and does not return it on destroy).
+    bool shared_recorded() const override { return false; }
+    bool tail_recorded() const override { return false; }
+#endif
     bool router_rows_to_host(int n) const override {
 #if defined(STRATA_GPU_METAL)
         if ((q4_metal_parallel_waves_enabled() || q4_metal_fused_epilogue_enabled()) &&

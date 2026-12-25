@@ -33129,9 +33129,11 @@ void Engine::run(const int32_t* tokens, int n) {
         embed_rows(tokens, pos_, n, h_r_);
     if (n < kStageRows) copy2(h_r_, r_, n * (int) r_row, nullptr, nullptr, 0, st_);
     else ck(cudaMemcpyAsync(r_, h_r_, (size_t) n * r_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+#if !defined(STRATA_GPU_SYCL)
     // Callers like keep(), burst_keep(), and eval(..., want_logits=false) invoke draft_rows() -> draft_input()
     // immediately after run() without sync_st(); record ev_hr_ so the next host write to h_r_ waits for this copy.
     mark_hr_copy();
+#endif
 #if defined(STRATA_GPU_METAL)
     }
 #endif
@@ -33182,6 +33184,12 @@ void Engine::run(const int32_t* tokens, int n) {
         copy2(h_at_, at_, n * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
         mark_hr_copy();
     }
+#if defined(STRATA_GPU_SYCL)
+    else {
+        // Deferred from after h_r_ copy above so in-order st_ records ev_hr_ once instead of two barriers per token.
+        mark_hr_copy();
+    }
+#endif
     // A layer's launches around its routed experts.  up(): to its router's copy, with the shared expert behind it.
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
     // call's tokens together are [0, window) by their number, and a half of a window comes after those, by the
@@ -33216,7 +33224,7 @@ void Engine::run(const int32_t* tokens, int n) {
     const auto tail = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         dbg("ffn", il, fo_, n_embd_);
-        if (replay && L.fixed) replayed(L.tail, (size_t) tail_key(il, m) * recs + rec, [&] { layer_tail(L, il, m); });
+        if (replay && L.fixed && tail_recorded()) replayed(L.tail, (size_t) tail_key(il, m) * recs + rec, [&] { layer_tail(L, il, m); });
         else layer_tail(L, il, m);
     };
 
@@ -35837,7 +35845,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             if (il >= 0) {
                 Layer& L = layers_[(size_t) il];
                 if (add) moe_add(m);
-                if (replay && L.fixed) replayed(L.tail, rk, [&] { layer_tail(L, il, m); });
+                if (replay && L.fixed && tail_recorded()) replayed(L.tail, rk, [&] { layer_tail(L, il, m); });
                 else layer_tail(L, il, m);
             }
             int j = il < 0 ? lo_ : il + 1;
@@ -36084,7 +36092,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 layer_tail(L, il, R);
             }
             rows_of_ = nullptr;
-        } else if (replay && L.fixed && !step_captures_taps()) {
+        } else if (replay && L.fixed && tail_recorded() && !step_captures_taps()) {
             replayed(L.tail, rec, [&] { layer_tail(L, il, R); });
         } else {
             layer_tail(L, il, R);

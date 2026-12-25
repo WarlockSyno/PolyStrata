@@ -40,6 +40,12 @@ protected:
     void moe_shared(const Layer& L, int il, int n) override;
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
+#if defined(STRATA_GPU_SYCL)
+    // Skip 1-node L.shared (memset) and L.tail (axpy) command graphs: L0 retains ~1.38 MiB/graph on finalize
+    // and does not return it to ext_intel_free_memory on destroy.
+    bool shared_recorded() const override { return false; }
+    bool tail_recorded() const override { return false; }
+#endif
     const Names* tensor_alias(const char* name) const override;
 
 private:

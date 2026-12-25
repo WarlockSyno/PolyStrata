@@ -637,10 +637,29 @@ Error memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, si
 }
 
 // ---- streams
+namespace {
+bool event_profiling_on() {
+    static const bool v = [] {
+        const char* t = std::getenv("STRATA_POLY_DF2_TIMING");
+        const char* ht = std::getenv("STRATA_POLY_DF2_HEAD_TIMING");
+        return (t && t[0] == '1') || (ht && ht[0] == '1');
+    }();
+    return v;
+}
+
+}  // namespace
+
 Error stream_create(Stream* s, unsigned) {
     return guarded([&] {
         sycl::queue& d = default_queue();
         sycl::queue* q = nullptr;
+        if (event_profiling_on()) {
+            // Level Zero V2 returns UR_RESULT_ERROR_PROFILING_INFO_NOT_AVAILABLE when enable_profiling() is combined
+            // with no_immediate_command_list(), so opt into profiling without batching only when timing is requested.
+            q = new sycl::queue(d.get_context(), d.get_device(),
+                                sycl::property_list{sycl::property::queue::in_order(),
+                                                    sycl::property::queue::enable_profiling()});
+        } else
 #if defined(SYCL_EXT_INTEL_QUEUE_IMMEDIATE_COMMAND_LIST)
         if (!integrated()) {
             // Batched (regular) Level Zero command lists on discrete DG2 avoid immediate-list per-launch overhead
@@ -799,13 +818,24 @@ Error event_synchronize(Event e) {
     if (!e || !recorded_ev(e, &ev)) return kSuccess;
     return guarded([&] { ev.wait_and_throw(); });
 }
-// no profiling queues: the host clock at the two records, after both completed (a coarse figure, for logs only)
+// Return GPU device timestamps when timing queues are explicitly enabled (STRATA_POLY_DF2_TIMING=1 or
+// STRATA_POLY_DF2_HEAD_TIMING=1), falling back to host enqueue delta otherwise (zero overhead on normal decode).
 Error event_elapsed_ms(float* ms, Event a, Event b) {
     sycl::event ea, eb;
     std::chrono::steady_clock::time_point ta, tb;
     if (!a || !b || !recorded_ev(a, &ea, &ta) || !recorded_ev(b, &eb, &tb)) return fail(kErrorInvalidValue);
     Error rc = guarded([&] { ea.wait_and_throw(); eb.wait_and_throw(); });
     if (rc != kSuccess) return rc;
+    if (event_profiling_on()) {
+        try {
+            const uint64_t t0 = ea.get_profiling_info<sycl::info::event_profiling::command_end>();
+            const uint64_t t1 = eb.get_profiling_info<sycl::info::event_profiling::command_end>();
+            *ms = t1 >= t0 ? static_cast<float>(static_cast<double>(t1 - t0) * 1e-6) : 0.0f;
+            return kSuccess;
+        } catch (const sycl::exception&) {
+            // Fall through to host timestamps if either event came from a non-profiling queue (e.g. default_queue()).
+        }
+    }
     *ms = std::chrono::duration<float, std::milli>(tb - ta).count();
     return kSuccess;
 }
