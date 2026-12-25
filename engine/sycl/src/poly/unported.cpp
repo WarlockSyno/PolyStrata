@@ -69,7 +69,6 @@ auto strata::poly::idx_store(float const*, float const*, float*, int, int, long,
 auto strata::poly::ink_attend_chunk(strata::poly::InkAttn const&, void*) -> void { strata_poly_sycl_unported("poly::ink_attend_chunk"); }
 auto strata::poly::kda_conv(float const*, float*, float const*, float const*, float const*, float*, int, int, void*, float*, unsigned long, int) -> void { strata_poly_sycl_unported("poly::kda_conv"); }
 auto strata::poly::kda_step(float*, float*, float const*, float const*, float*, float const*, float const*, float*, int, int, int, float, float, void*, float*, unsigned long, int) -> void { strata_poly_sycl_unported("poly::kda_step"); }
-auto strata::poly::merge_attn_piece(float*, float*, float const*, float const*, int, int, int, void*) -> void { strata_poly_sycl_unported("poly::merge_attn_piece"); }
 auto strata::poly::q4_attend_nvfp4(float const*, unsigned char const*, unsigned char const*, long, int, float*, float*, unsigned long, int, int, int, float, void*, bool, long long const*, int, int, float*) -> void { strata_poly_sycl_unported("poly::q4_attend_nvfp4"); }
 auto strata::poly::q4_kv_store_nvfp4(float const*, float const*, unsigned char*, unsigned char*, int, int, long, int, void*, int) -> void { strata_poly_sycl_unported("poly::q4_kv_store_nvfp4"); }
 auto strata::poly::q4_kv_store_nvfp4_at(float const*, float const*, unsigned char*, unsigned char*, int, int, long long const*, int, int, void*) -> void { strata_poly_sycl_unported("poly::q4_kv_store_nvfp4_at"); }
