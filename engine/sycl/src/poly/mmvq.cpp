@@ -2089,6 +2089,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 #include <oneapi/mkl/blas.hpp>
 
 
+namespace strata::gpu { bool sycl_capturing(void* stream); }
 namespace strata::poly {
 namespace {
 
@@ -4251,6 +4252,12 @@ void launch(const uint8_t* w, const int64_t* at, size_t stride, int n, const syc
         h.parallel_for(sycl::nd_range<2>({size_t(n) * size_t(chunks), groups * SGS * 8}, {1, SGS * 8}),
                        Grf128Sg8<sycl::nd_item<2>, decltype(body)>{body});
     });
+    // Arc A750 (ACM-G10, Level Zero 1.18.40734 / NEO 26.44.40734): back-to-back dg2_2d launches on an in_order queue
+    // intermittently corrupt the second launch's output (-nan / +/-1e9 in float, +/-65504 in half; 24/98 unguarded,
+    // 1/35 with ext_oneapi_submit_barrier(), 0/50 with q.wait()).  Drain the queue after each dg2_2d launch when not
+    // recording a command graph (prefill/batch path only; ~20 us vs multi-ms MMQ).
+    if (!strata::gpu::sycl_capturing(stream)) qq.q.wait();
+    else qq.q.ext_oneapi_submit_barrier();
 }
 
 template <int TYPE, bool SWI = false, bool HO = false>
