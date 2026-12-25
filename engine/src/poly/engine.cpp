@@ -26524,7 +26524,14 @@ void Engine::build_mirror() {
         const char* cf = std::getenv("STRATA_POLY_CARD_FAR");
         const bool fits = d_far_ && opt_.batch == 0 && (size_t) fcap * ahead_stride_ <= stage_narrow_;
         const int groups = (int) fetch.size() / kPicks;
-        if (fits && !cf && !prior_.empty() && groups >= 2) {
+#if defined(STRATA_GPU_SYCL)
+        // far_plan/far_pull are unported stubs on SYCL: skip the startup far_pull probe so partial VRAM caches
+        // stay on the host-routed path instead of exiting with status 3.
+        const bool probe_far = false;
+#else
+        const bool probe_far = fits && !cf && !prior_.empty() && groups >= 2;
+#endif
+        if (probe_far) {
             // each group of kPicks timed on its own, after one that wakes the bus; the median
             h2d(d_fetch_, fetch.data(), fetch.size() * sizeof(fetch[0]));
             h2d(d_nfetch_, &kPicks, sizeof(int));
@@ -26571,7 +26578,15 @@ void Engine::build_mirror() {
                          far_bytes / (1 << 20), far_ms, gbs, moe_layers, 1000.0 * trip[trip.size() / 2], host_ms,
                          card_far_ ? "card" : "host");
         } else {
+#if defined(STRATA_GPU_SYCL)
+            (void) fits;
+            (void) groups;
+            card_far_ = false;
+            if (cf && cf[0] == '1')
+                std::fprintf(stderr, "strata-poly: SYCL: STRATA_POLY_CARD_FAR=1 ignored (far_plan/far_pull unported)\n");
+#else
             card_far_ = fits && cf && cf[0] == '1';
+#endif
             if (card_far_)
                 std::fprintf(stderr, "strata-poly: experts the card lacks: copied by the card from the mirror "
                                      "(STRATA_POLY_CARD_FAR=1)\n");
