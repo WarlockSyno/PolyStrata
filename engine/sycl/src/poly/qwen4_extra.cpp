@@ -516,9 +516,15 @@ void q4_head2_pick_batch(const void* copy, const void* head_q6k, const float* x,
 
 
 // ---- the CUDA engine's switches the shared Qwen4 code asks on SYCL too ----
-// STRATA_POLY_BATCH_KV_F16's batched append (the same bits as store_f16() and store_f16_at()) is not on SYCL: the
-// two stores write the cache.  q4_qsa_score_tiled() is the CUDA tests' switch of a kernel this port has one form of.
-bool q4_batch_kv_f16_enabled() { return false; }
+// STRATA_POLY_BATCH_KV_F16: batched FP16 KV append (q4_kv_append_f16_steps / q4_kv_append_f16_seqs), on by default
+// matching CUDA (qwen4.cu:12038).  q4_qsa_score_tiled() is the CUDA tests' switch of a kernel this port has one form of.
+bool q4_batch_kv_f16_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_BATCH_KV_F16");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return on;
+}
 void q4_qsa_score_tiled(bool) {}
 
 // ---- MTP Leviathan top-16 sampler (qwen4.cu's q4_mtp_logits_topk16_*): the exact 16 best of the head's logits
