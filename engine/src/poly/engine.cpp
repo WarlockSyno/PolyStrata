@@ -16100,6 +16100,9 @@ void Engine::load(const Options& o) {
     gpu::metal::set_scoped_residency(o.metal_balanced);
 #endif
     opt_ = o;
+#if defined(STRATA_GPU_SYCL)
+    if (const char* v = std::getenv("STRATA_SYCL_GRAPHS"); v && v[0] == '0') opt_.graphs = false;
+#endif
     if (!opt_.kv_grow && (opt_.kv_resident > 0 || opt_.kv_block_cache > 0)) {
         opt_.kv_resident = opt_.kv_block_cache = opt_.kv_stage_above = 0;
     } else if (opt_.batch > 0) {
