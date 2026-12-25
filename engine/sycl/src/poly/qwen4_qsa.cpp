@@ -1302,11 +1302,16 @@ namespace {
 // q4_qsa_score_batch_force() (poly_tests/qsa_score_test.cpp): 1 or 0 whatever STRATA_SYCL_Q4_IDX_BATCH says and
 // however many rows, -1 follows the switch.  Below 8 rows (a verify window) the 8-token kernel leaves lanes idle and
 // is slower on an Arc B390 (2 rows over 8,192 blocks: 149 us against 47), so those keep a sub-group a block and token.
+// Unset STRATA_SYCL_Q4_IDX_BATCH defaults on where has_2d_block_io() holds (Xe2+) and off on non-Xe2 (DG2).
 int g_idx_batch_force = -1;
 bool idx_batch_on(int rows) {
     if (g_idx_batch_force >= 0) return g_idx_batch_force != 0;
     if (rows < 8) return false;
-    static const bool on = [] { const char* e = std::getenv("STRATA_SYCL_Q4_IDX_BATCH"); return !(e && e[0] == '0'); }();
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_SYCL_Q4_IDX_BATCH");
+        if (e && *e) return e[0] != '0';
+        return strata::poly::xe::has_2d_block_io(strata::gpu::sycl_queue(nullptr).get_device());
+    }();
     return on;
 }
 }  // namespace

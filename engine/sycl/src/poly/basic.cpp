@@ -137,10 +137,13 @@ void gemv_rowsp(const W* w, const float* x, float* y, int n_in, int n_out, int r
 // adds each warp's warp_sum() of those, warp 0 first.  Here lane l keeps thread 32 v + l's sum in acc[v] for each of
 // the T / 32 warps v and adds their warp_sum()s in the same order, so every output has gemv()'s bits.  gemv() spends
 // a work-group of up to 1,024 items and two barriers on an output: Qwen4's router (2048 x 256, BF16) took 19.5 us a
-// launch on an Arc B390, against 9.2 us to read its weights.  STRATA_SYCL_GEMV_SG=0 runs gemv() (read at each call).
+// launch on an Arc B390, against 9.2 us to read its weights.  STRATA_SYCL_GEMV_SG=0/1 overrides (read at each call);
+// defaults on where has_2d_block_io() holds (Xe2+) and off on non-Xe2 (DG2).
 bool gemv_sg_on() {
     const char* v = std::getenv("STRATA_SYCL_GEMV_SG");
-    return !(v && v[0] == '0');
+    if (v && *v) return v[0] != '0';
+    static const bool on = strata::poly::xe::has_2d_block_io(strata::gpu::sycl_queue(nullptr).get_device());
+    return on;
 }
 constexpr int kSgOuts = 8;
 template <class W, int NW>
