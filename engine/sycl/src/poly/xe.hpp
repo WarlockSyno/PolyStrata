@@ -108,6 +108,29 @@ inline bool has_2d_block_io(const sycl::device& d) {
     cached_val = supported;
     return supported;
 }
+
+inline bool device_has_matrix(const sycl::device& d, sycl::ext::oneapi::experimental::matrix::matrix_type at,
+                              sycl::ext::oneapi::experimental::matrix::matrix_type bt, size_t n, size_t k) {
+    try {
+        for (const auto& c : d.get_info<sycl::ext::oneapi::experimental::info::device::matrix_combinations>())
+            if (c.atype == at && c.btype == bt && c.nsize == n && c.ksize == k) return true;
+    } catch (...) {
+    }
+    return false;
+}
+
+inline bool has_xmx_tf32_n16(const sycl::device& d) {
+    namespace mx = sycl::ext::oneapi::experimental::matrix;
+    thread_local std::optional<sycl::device> cached_dev;
+    thread_local bool cached_val = false;
+    if (cached_dev.has_value() && *cached_dev == d) return cached_val;
+    const bool ok = has_2d_block_io(d) && has_sg16_dpas(d) &&
+                    device_has_matrix(d, mx::matrix_type::tf32, mx::matrix_type::tf32, 16, 8);
+    cached_dev = d;
+    cached_val = ok;
+    return ok;
+}
+
 }
 #ifdef __SYCL_DEVICE_ONLY__
 SYCL_EXTERNAL strata::poly::xe::f8v __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, strata::poly::xe::s8v,
