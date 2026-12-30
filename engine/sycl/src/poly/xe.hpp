@@ -193,6 +193,9 @@ inline bool has_xmx_tf32_n16(const sycl::device& d) {
 SYCL_EXTERNAL strata::poly::xe::f8v __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, strata::poly::xe::s8v,
                                                                                   strata::poly::xe::i8v,
                                                                                   strata::poly::xe::f8v, int32_t);
+SYCL_EXTERNAL strata::poly::xe::f8v __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, strata::poly::xe::i8v,
+                                                                                  strata::poly::xe::i8v,
+                                                                                  strata::poly::xe::f8v, int32_t);
 SYCL_EXTERNAL __attribute__((convergent)) void __spirv_Subgroup2DBlockLoadINTEL(
     int element_size, int block_width, int block_height, int block_count, const void* base, int width_bytes, int height,
     int pitch_bytes, strata::poly::xe::i2v coord, void* dst);
@@ -204,6 +207,8 @@ SYCL_EXTERNAL __attribute__((convergent)) void __spirv_Subgroup2DBlockLoadTransf
     int pitch_bytes, strata::poly::xe::i2v coord, void* dst);
 #else   // the host compiles the kernels' bodies too; never called there
 inline strata::poly::xe::f8v __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, strata::poly::xe::s8v, strata::poly::xe::i8v,
+                                                                           strata::poly::xe::f8v c, int32_t) { std::abort(); return c; }
+inline strata::poly::xe::f8v __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, strata::poly::xe::i8v, strata::poly::xe::i8v,
                                                                            strata::poly::xe::f8v c, int32_t) { std::abort(); return c; }
 inline void __spirv_Subgroup2DBlockLoadINTEL(int, int, int, int, const void*, int, int, int, strata::poly::xe::i2v, void*) {
     std::abort();
