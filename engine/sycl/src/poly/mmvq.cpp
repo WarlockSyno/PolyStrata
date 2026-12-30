@@ -763,7 +763,6 @@ bool ids_group_on() {   // STRATA_IDS_GROUP=0/1 overrides; default off on DG2 (n
     const char* v = env::env_nonempty_str("STRATA_IDS_GROUP");
     if (v) return v[0] != '0';
     return strata::poly::xe::has_2d_block_io(strata::gpu::sycl_queue(nullptr).get_device());
-    return on;
 }
 
 // One work-group of 64: a pair leads a group when it is the first, ninth, .. pair of its expert so far.
