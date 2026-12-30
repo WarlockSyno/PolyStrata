@@ -5,6 +5,7 @@
 // order of the float sums is not CUDA's: a row is not the CUDA build's to the last bit.
 #include "dev.hpp"
 #include "poly_env.hpp"
+#include "xe.hpp"
 
 #define GGML_COMMON_DECL_SYCL
 #define GGML_COMMON_IMPL_SYCL
@@ -760,7 +761,7 @@ struct IdsGroups {
 static_assert(sizeof(IdsGroups) <= kMmvqIdsGroupBytes, "IdsGroups fits kMmvqIdsGroupBytes");
 
 bool ids_group_on() {   // STRATA_IDS_GROUP=0/1 overrides; default off on DG2 (non-Xe2) where the 8-way switch spills GRFs
-    const char* v = env::env_nonempty_str("STRATA_IDS_GROUP");
+    const char* v = strata::poly::env::env_nonempty_str("STRATA_IDS_GROUP");
     if (v) return v[0] != '0';
     return strata::poly::xe::has_2d_block_io(strata::gpu::sycl_queue(nullptr).get_device());
 }
