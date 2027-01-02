@@ -72380,6 +72380,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_BATCHED_L0",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/runtime.cpp",
+     "line": 143,
+     "backend": "sycl",
+     "fn": "env_flag_default"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2027-01-02",
+   "since": "next",
+   "last_commit": "",
+   "last_date": "2027-01-02",
+   "status": "research",
+   "owner": "sycl/poly",
+   "note": "Opt-in (=1), off by default: create non-integrated SYCL streams with batched Level Zero command lists (no_immediate_command_list) and defer cross-queue stream_wait_event dependencies to handler::depends_on on the next async copy, memset, or host_task.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_BF16_DET",
    "backends": [
     "sycl"

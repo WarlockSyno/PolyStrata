@@ -47,6 +47,7 @@ struct GraphImpl;
 // after a copy of it is taken, with the lock let go.
 struct EventImpl {
     sycl::event ev;
+    sycl::queue* q = nullptr;     // queue this event was last recorded on
     bool recorded = false;
     GraphImpl* graph = nullptr;   // recorded on a stream that was being captured into this graph
     std::chrono::steady_clock::time_point host_time{};
@@ -101,8 +102,13 @@ sycl::queue& q_of(Stream s) {
 }
 }  // namespace
 
+namespace { void flush_pending_waits(sycl::queue& q); }
 // the kernels' way to their queue (src/poly/dev.hpp)
-sycl::queue& sycl_queue(void* stream) { return q_of(reinterpret_cast<Stream>(stream)); }
+sycl::queue& sycl_queue(void* stream) {
+    sycl::queue& q = q_of(reinterpret_cast<Stream>(stream));
+    flush_pending_waits(q);
+    return q;
+}
 
 namespace {
 
@@ -120,6 +126,7 @@ void forget_events(GraphImpl* g) {
     for (EventImpl* e : g->events) {
         e->graph = nullptr;
         e->recorded = false;
+        e->q = nullptr;
     }
     g->events.clear();
 }
@@ -127,6 +134,83 @@ void forget_events(GraphImpl* g) {
 void detach_event(EventImpl* e) {
     if (e->graph) e->graph->events.erase(e);
     e->graph = nullptr;
+}
+
+// Opt-in (=1, off by default): create non-integrated SYCL streams with batched Level Zero command lists
+// (no_immediate_command_list) and defer cross-queue stream_wait_event() dependencies to handler::depends_on()
+// on the next async copy, memset, or host_task.
+bool batched_l0_on() {
+    static const bool v = strata::poly::env::env_flag_default("STRATA_SYCL_BATCHED_L0", false);
+    return v;
+}
+
+std::atomic<int> g_pending_waits{0};
+std::mutex& pending_mu() { static std::mutex m; return m; }
+std::unordered_map<sycl::queue*, std::vector<sycl::event>>& pending_waits() {
+    static std::unordered_map<sycl::queue*, std::vector<sycl::event>> p;
+    return p;
+}
+std::vector<sycl::event> take_pending_waits(sycl::queue& q) {
+    std::vector<sycl::event> out;
+    if (g_pending_waits.load(std::memory_order_acquire) == 0) return out;
+    std::lock_guard<std::mutex> lk(pending_mu());
+    auto it = pending_waits().find(&q);
+    if (it != pending_waits().end()) {
+        out = std::move(it->second);
+        pending_waits().erase(it);
+        g_pending_waits.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    return out;
+}
+void flush_pending_waits(sycl::queue& q) {
+    std::vector<sycl::event> waits = take_pending_waits(q);
+    if (!waits.empty()) q.ext_oneapi_submit_barrier(waits);
+}
+void add_pending_wait(sycl::queue& q, const sycl::event& ev) {
+    std::vector<sycl::event> overflow;
+    {
+        std::lock_guard<std::mutex> lk(pending_mu());
+        auto& v = pending_waits()[&q];
+        const bool was_empty = v.empty();
+        if (v.size() >= 8) {
+            v.erase(std::remove_if(v.begin(), v.end(), [](sycl::event& e) {
+                try {
+                    return e.get_info<sycl::info::event::command_execution_status>() ==
+                           sycl::info::event_command_status::complete;
+                } catch (...) {
+                    return false;
+                }
+            }), v.end());
+        }
+        v.push_back(ev);
+        if (was_empty) g_pending_waits.fetch_add(1, std::memory_order_acq_rel);
+        if (v.size() >= 16) {
+            overflow = std::move(v);
+            pending_waits().erase(&q);
+            g_pending_waits.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+    if (!overflow.empty()) q.ext_oneapi_submit_barrier(overflow);
+}
+void clear_pending_waits(sycl::queue& q) {
+    if (g_pending_waits.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard<std::mutex> lk(pending_mu());
+    if (pending_waits().erase(&q)) g_pending_waits.fetch_sub(1, std::memory_order_acq_rel);
+}
+bool pending_waits_complete(sycl::queue& q) {
+    if (g_pending_waits.load(std::memory_order_acquire) == 0) return true;
+    std::vector<sycl::event> snap;
+    {
+        std::lock_guard<std::mutex> lk(pending_mu());
+        auto it = pending_waits().find(&q);
+        if (it == pending_waits().end()) return true;
+        snap = it->second;
+    }
+    for (sycl::event& e : snap) {
+        if (e.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete)
+            return false;
+    }
+    return true;
 }
 
 template <class F> Error guarded(F&& f) {
@@ -143,9 +227,14 @@ template <class F> Error guarded(F&& f) {
 
 // every stream the engine made, and the default one: CUDA's synchronous calls order against all of them
 void wait_all() {
-    default_queue().wait_and_throw();
+    sycl::queue& dq = default_queue();
+    flush_pending_waits(dq);
+    dq.wait_and_throw();
     std::lock_guard<std::mutex> lk(streams_mu());
-    for (sycl::queue* q : streams()) q->wait_and_throw();
+    for (sycl::queue* q : streams()) {
+        flush_pending_waits(*q);
+        q->wait_and_throw();
+    }
 }
 
 bool integrated() {
@@ -449,6 +538,7 @@ bool copy_pageable_to_vmem(sycl::queue& q, void* dst, const void* src, size_t by
         if (captures().count(&q)) return false;
     }
     if (!is_vmem_ptr(dst) || !pageable(src, q)) return false;
+    flush_pending_waits(q);
     constexpr size_t kBounceBytes = size_t(4) << 20;
     static std::mutex mu;
     static uint8_t* buf[2] = {nullptr, nullptr};
@@ -484,7 +574,16 @@ Error memset_device(void* p, int value, size_t bytes) {
 }
 Error memset_async(void* p, int value, size_t bytes, Stream s) {
     return guarded([&] {
-        q_of(s).memset(p, value, bytes);
+        sycl::queue& q = q_of(s);
+        std::vector<sycl::event> waits = take_pending_waits(q);
+        if (!waits.empty()) {
+            q.submit([&](sycl::handler& h) {
+                h.depends_on(waits);
+                h.memset(p, value, bytes);
+            });
+            return;
+        }
+        q.memset(p, value, bytes);
     });
 }
 
@@ -502,7 +601,12 @@ Error memcpy_async(void* dst, const void* src, size_t bytes, CopyKind kind, Stre
     return guarded([&] {
         sycl::queue& q = q_of(s);
         if ((kind == kHostToDevice || kind == kCopyDefault) && copy_pageable_to_vmem(q, dst, src, bytes, false)) return;
-        sycl::event e = q.memcpy(dst, src, bytes);
+        std::vector<sycl::event> waits = take_pending_waits(q);
+        sycl::event e = waits.empty() ? q.memcpy(dst, src, bytes)
+                                      : q.submit([&](sycl::handler& h) {
+                                            h.depends_on(waits);
+                                            h.memcpy(dst, src, bytes);
+                                        });
         copy_done(e, q, dst, src);
     });
 }
@@ -511,7 +615,13 @@ Error memcpy_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, 
     if (width == 0 || height == 0) return kSuccess;
     return guarded([&] {
         sycl::queue& q = q_of(s);
-        copy_done(q.ext_oneapi_memcpy2d(dst, dpitch, src, spitch, width, height), q, dst, src);
+        std::vector<sycl::event> waits = take_pending_waits(q);
+        sycl::event e = waits.empty() ? q.ext_oneapi_memcpy2d(dst, dpitch, src, spitch, width, height)
+                                      : q.submit([&](sycl::handler& h) {
+                                            h.depends_on(waits);
+                                            h.ext_oneapi_memcpy2d(dst, dpitch, src, spitch, width, height);
+                                        });
+        copy_done(e, q, dst, src);
     });
 }
 Error memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, Stream s) {
@@ -523,7 +633,18 @@ Error memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, si
 Error stream_create(Stream* s, unsigned) {
     return guarded([&] {
         sycl::queue& d = default_queue();
-        auto* q = new sycl::queue(d.get_context(), d.get_device(), sycl::property::queue::in_order());
+        sycl::queue* q = nullptr;
+#if defined(SYCL_EXT_INTEL_QUEUE_IMMEDIATE_COMMAND_LIST)
+        if (batched_l0_on() && !integrated()) {
+            q = new sycl::queue(
+                d.get_context(), d.get_device(),
+                sycl::property_list{sycl::property::queue::in_order(),
+                                    sycl::ext::intel::property::queue::no_immediate_command_list()});
+        } else
+#endif
+        {
+            q = new sycl::queue(d.get_context(), d.get_device(), sycl::property::queue::in_order());
+        }
         {
             std::lock_guard<std::mutex> lk(streams_mu());
             streams().insert(q);
@@ -534,7 +655,11 @@ Error stream_create(Stream* s, unsigned) {
 Error stream_destroy(Stream s) {
     if (!s) return kSuccess;
     auto* q = reinterpret_cast<sycl::queue*>(s);
-    Error e = guarded([&] { q->wait_and_throw(); });
+    Error e = guarded([&] {
+        flush_pending_waits(*q);
+        q->wait_and_throw();
+    });
+    clear_pending_waits(*q);
     {
         std::lock_guard<std::mutex> lk(streams_mu());
         streams().erase(q);
@@ -542,10 +667,19 @@ Error stream_destroy(Stream s) {
     delete q;
     return e;
 }
-Error stream_synchronize(Stream s) { return guarded([&] { q_of(s).wait_and_throw(); }); }
+Error stream_synchronize(Stream s) {
+    return guarded([&] {
+        sycl::queue& q = q_of(s);
+        flush_pending_waits(q);
+        q.wait_and_throw();
+    });
+}
 Error stream_query(Stream s) {
     bool empty = true;
-    Error e = guarded([&] { empty = q_of(s).ext_oneapi_empty(); });
+    Error e = guarded([&] {
+        sycl::queue& q = q_of(s);
+        empty = pending_waits_complete(q) && q.ext_oneapi_empty();
+    });
     if (e != kSuccess) return e;
     return empty ? kSuccess : kNotReady;
 }
@@ -557,12 +691,16 @@ Error stream_wait_event(Stream s, Event e, unsigned) {
     if (!e) return kSuccess;
     return guarded([&] {
         sycl::queue* raw = s ? reinterpret_cast<sycl::queue*>(s) : &any_queue();
+        sycl::queue& q = q_of(s);
         sycl::event ev;
+        sycl::queue* eq = nullptr;
+        bool q_capturing = false;
         {
             // e->graph is read under the lock: a capture's end or its graph's destruction on another thread clears it
             std::lock_guard<std::mutex> lk(capture_mu());
             if (!e->recorded) return;   // CUDA: waiting on a never-recorded event is a no-op
-            if (e->graph && !captures().count(raw)) {
+            const bool raw_capturing = captures().count(raw) > 0;
+            if (e->graph && !raw_capturing) {
                 bool added = false;
                 {
                     std::lock_guard<std::mutex> rl(redirect_mu());
@@ -574,13 +712,27 @@ Error stream_wait_event(Stream s, Event e, unsigned) {
                 }
                 return;   // the same in-order queue as the event's: nothing to wait for
             }
+            q_capturing = raw_capturing || captures().count(&q) > 0;
             ev = e->ev;
+            eq = e->q;
         }
-        q_of(s).ext_oneapi_submit_barrier({ev});
+        if (batched_l0_on() && !q_capturing) {
+            if (eq == &q) return;   // in-order queue already orders subsequent work after ev
+            add_pending_wait(q, ev);
+            return;
+        }
+        q.ext_oneapi_submit_barrier({ev});
     });
 }
 Error launch_host_func(Stream s, HostFn fn, void* arg) {
-    return guarded([&] { q_of(s).submit([&](sycl::handler& h) { h.host_task([fn, arg] { fn(arg); }); }); });
+    return guarded([&] {
+        sycl::queue& q = q_of(s);
+        std::vector<sycl::event> waits = take_pending_waits(q);
+        q.submit([&](sycl::handler& h) {
+            if (!waits.empty()) h.depends_on(waits);
+            h.host_task([fn, arg] { fn(arg); });
+        });
+    });
 }
 
 // ---- events
@@ -600,6 +752,7 @@ Error event_record(Event e, Stream s) {
     if (!e) return fail(kErrorInvalidValue);
     return guarded([&] {
         sycl::queue& q = q_of(s);
+        std::vector<sycl::event> waits = take_pending_waits(q);
         // the barrier goes in with the lock held, so it is in the capture exactly when the event belongs to it
         // (begin_capture() and end_capture() start and stop the recording with the lock held too)
         std::lock_guard<std::mutex> lk(capture_mu());
@@ -609,7 +762,8 @@ Error event_record(Event e, Stream s) {
             e->graph = it->second;
             e->graph->events.insert(e);
         }
-        e->ev = q.ext_oneapi_submit_barrier();
+        e->ev = waits.empty() ? q.ext_oneapi_submit_barrier() : q.ext_oneapi_submit_barrier(waits);
+        e->q = &q;
         e->recorded = true;
         e->host_time = std::chrono::steady_clock::now();
     });
@@ -662,6 +816,7 @@ Error begin_capture(Stream s) {
     if (!s) return fail(kErrorUnsupported);   // CUDA refuses to capture the legacy default stream too
     if (!strata::poly::env::env_flag_default("STRATA_SYCL_GRAPHS", true)) return fail(kErrorUnsupported);
     return guarded([&] {
+        flush_pending_waits(q);
         auto* g = new GraphImpl{sx::command_graph<sx::graph_state::modifiable>(q.get_context(), q.get_device())};
         g->home = &q;
         std::lock_guard<std::mutex> lk(capture_mu());
@@ -719,7 +874,11 @@ Error graph_instantiate(GraphExec* x, Graph g) {
 }
 Error graph_launch(GraphExec x, Stream s) {
     if (!x) return fail(kErrorInvalidValue);
-    return guarded([&] { q_of(s).ext_oneapi_graph(x->x); });
+    return guarded([&] {
+        sycl::queue& q = q_of(s);
+        flush_pending_waits(q);
+        q.ext_oneapi_graph(x->x);
+    });
 }
 Error graph_upload(GraphExec, Stream) { return kSuccess; }
 Error graph_destroy(Graph g) {
