@@ -1646,10 +1646,14 @@ void ink_mul_sigmoid(float* x, const float* gate, size_t n, void* stream) {
 void ink_softcap(float* logits, int n_keep, int n_all, int rows, float cap, void* stream) {
     if (rows <= 0) return;
     const size_t total = size_t(rows) * n_all;
+    // cap == INFINITY (or <= 0) means "no cap" (finish_logits passes INFINITY when the file
+    // has no final_logit_softcapping but a padded vocab): pass kept logits through unchanged.
+    // cap * tanh(v / cap) would be INFINITY * tanh(0) == NaN for every kept logit.
+    const bool has_cap = std::isfinite(cap) && cap > 0.0f;
     plain(stream, grid(groups(total, 256), 1, 1, 256), [=](sycl::nd_item<3> it) {
         const size_t idx = it.get_global_id(2);
         if (idx >= total) return;
-        logits[idx] = (int) (idx % n_all) < n_keep ? cap * sycl::tanh(logits[idx] / cap)
+        logits[idx] = (int) (idx % n_all) < n_keep ? (has_cap ? cap * sycl::tanh(logits[idx] / cap) : logits[idx])
                                                    : -std::numeric_limits<float>::infinity();
     });
 }
