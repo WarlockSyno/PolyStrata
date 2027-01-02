@@ -176,7 +176,7 @@ if(BUILD_TESTING)
   add_test(NAME poly_sycl_usage COMMAND strata-poly)   # no arguments: the usage, and the end
   set_tests_properties(poly_sycl_usage PROPERTIES PASS_REGULAR_EXPRESSION "usage: strata-poly" LABELS "sycl;poly")
   # the kernels against the host (they need the GPU)
-  foreach(t mmvq attend gdn mmq gemv q4small pattn gdn_sig qsa_score gemv_rows qsa_dec)
+  foreach(t mmvq attend attend_kolibri gdn mmq gemv q4small pattn gdn_sig qsa_score gemv_rows qsa_dec)
     add_executable(poly_sycl_${t}_test ${_poly_dir}/poly_tests/${t}_test.cpp)
     target_compile_options(poly_sycl_${t}_test PRIVATE ${_poly_sycl_flags})
     target_include_directories(poly_sycl_${t}_test PRIVATE ${STRATA_ROOT}/include ${_poly_src})
